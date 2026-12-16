@@ -36,14 +36,23 @@ struct Args {
     /// Optional target TPS across all workers (0 = saturated / max speed).
     #[arg(long, default_value_t = 0)]
     target_tps: u64,
+
+    /// Optional exact number of messages to send (0 = use duration_secs).
+    #[arg(long, default_value_t = 0)]
+    total_messages: u64,
+
+    /// Number of distinct MSISDN phone numbers in the payload pool.
+    #[arg(long, default_value_t = 10000)]
+    num_phones: usize,
 }
 
-fn build_payload_pool(count: usize) -> Vec<Bytes> {
+fn build_payload_pool(count: usize, num_phones: usize) -> Vec<Bytes> {
+    let phones = num_phones.max(1);
     (0..count)
         .map(|i| {
             let s = format!(
-                r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Fase 2 Chaos Benchmark"}}"#,
-                i % 10000
+                r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Simulação 1M"}}"#,
+                i % phones
             );
             Bytes::from(s)
         })
@@ -73,7 +82,7 @@ struct WorkerStats {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let payloads = Arc::new(build_payload_pool(2048));
+    let payloads = Arc::new(build_payload_pool(2048, args.num_phones));
 
     let total_tasks = args.connections * args.streams_per_conn;
     let pacing_interval = if args.target_tps > 0 {
@@ -121,7 +130,11 @@ async fn main() -> anyhow::Result<()> {
                     }
 
                     local_idx = local_idx.wrapping_add(1);
-                    let _seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    if args.total_messages > 0 && seq >= args.total_messages {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
                     let payload = payloads[local_idx % payloads.len()].clone();
 
                     if sender.ready().await.is_err() {
@@ -196,8 +209,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let measure_start = Instant::now();
-    tokio::time::sleep(Duration::from_secs(args.duration_secs)).await;
-    stop.store(true, Ordering::Release);
+    if args.total_messages > 0 {
+        while !stop.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    } else {
+        tokio::time::sleep(Duration::from_secs(args.duration_secs)).await;
+        stop.store(true, Ordering::Release);
+    }
     let elapsed = measure_start.elapsed();
 
     let mut merged = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
@@ -231,7 +250,7 @@ mod tests {
 
     #[test]
     fn payload_pool_builds_valid_json_with_msisdn() {
-        let pool = build_payload_pool(8);
+        let pool = build_payload_pool(8, 10);
         assert_eq!(pool.len(), 8);
         assert!(std::str::from_utf8(&pool[0]).unwrap().contains("\"msisdn\":\"+5511999990000\""));
     }

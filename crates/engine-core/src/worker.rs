@@ -276,6 +276,9 @@ impl WorkerLocalState {
             self.demo_bus
                 .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
         }
+        if !msg_id.starts_with("demo-") {
+            self.fsm.remove(msg_id);
+        }
     }
 }
 
@@ -409,6 +412,9 @@ async fn run_worker_loop(
                             if is_delivered {
                                 st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
                                 st.emit_event(&msg_id, &msisdn_copy, "RCS", "DELIVERED_RCS");
+                                if !msg_id.starts_with("demo-") {
+                                    st.fsm.remove(&msg_id);
+                                }
                             } else {
                                 st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
                                 st.emit_event(&msg_id, &msisdn_copy, "RCS", "READ_RCS");
