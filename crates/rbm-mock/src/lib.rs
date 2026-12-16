@@ -1,34 +1,221 @@
-//! High-throughput HTTP/2 RBM Mock Server responding `202 Accepted` from
-//! static RAM buffers to avoid becoming a benchmark bottleneck.
+//! High-throughput HTTP/2 RBM Mock Server with RAM number capability table,
+//! HMAC-SHA512 signed webhooks (`DELIVERED` / `READ`), and Chaos Engineering.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bytes::Bytes;
+use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::client::conn::http2::{self as client_http2, SendRequest};
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::net::TcpListener;
+use sha2::Sha512;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 
-/// Pre-allocated static response body for `202 Accepted`.
+type HmacSha512 = Hmac<Sha512>;
+
 static ACCEPTED_JSON: &[u8] = br#"{"status":"ACCEPTED","channel":"RCS"}"#;
 static HEALTH_OK: &[u8] = b"ok";
 static NOT_FOUND: &[u8] = br#"{"error":"not_found"}"#;
+static NO_RCS_JSON: &[u8] = br#"{"error":"rcs_not_supported"}"#;
+static ERR_429_JSON: &[u8] = br#"{"error":"rate_limited"}"#;
+static ERR_503_JSON: &[u8] = br#"{"error":"service_unavailable"}"#;
 
-/// Shared atomic counters for the RBM mock server.
-#[derive(Default)]
-pub struct MockMetrics {
+/// Capability state of a destination MSISDN in the in-memory directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberCapability {
+    RcsActive,
+    NoRcs,
+    OfflineTimeout,
+}
+
+/// Runtime chaos and webhook configuration for `rbm-mock`.
+#[derive(Debug, Clone)]
+pub struct ChaosConfig {
+    pub artificial_latency_ms: u64,
+    pub error_429_rate: f64,
+    pub error_503_rate: f64,
+    pub drop_ack_rate: f64,
+    pub late_ack_rate: f64,
+    pub late_ack_delay_ms: u64,
+    pub webhook_target: Option<SocketAddr>,
+    pub hmac_secret: String,
+    pub send_read_receipt: bool,
+}
+
+impl Default for ChaosConfig {
+    fn default() -> Self {
+        Self {
+            artificial_latency_ms: 0,
+            error_429_rate: 0.0,
+            error_503_rate: 0.0,
+            drop_ack_rate: 0.0,
+            late_ack_rate: 0.0,
+            late_ack_delay_ms: 500,
+            webhook_target: None,
+            hmac_secret: "motor-rcs-rbm-secret".to_string(),
+            send_read_receipt: false,
+        }
+    }
+}
+
+/// Shared state and atomic counters for the RBM mock server.
+pub struct MockState {
     pub accepted_requests: AtomicU64,
+    pub injected_errors: AtomicU64,
+    pub webhooks_sent: AtomicU64,
+    pub numbers: RwLock<HashMap<String, NumberCapability>>,
+    pub chaos: RwLock<ChaosConfig>,
+    webhook_pool: Mutex<Vec<Option<SendRequest<Full<Bytes>>>>>,
+    rng_counter: AtomicU64,
+}
+
+impl MockState {
+    pub fn new(chaos: ChaosConfig) -> Self {
+        let mut pool = Vec::with_capacity(8);
+        for _ in 0..8 {
+            pool.push(None);
+        }
+        Self {
+            accepted_requests: AtomicU64::new(0),
+            injected_errors: AtomicU64::new(0),
+            webhooks_sent: AtomicU64::new(0),
+            numbers: RwLock::new(HashMap::new()),
+            chaos: RwLock::new(chaos),
+            webhook_pool: Mutex::new(pool),
+            rng_counter: AtomicU64::new(1),
+        }
+    }
+
+    pub fn set_number(&self, msisdn: impl Into<String>, cap: NumberCapability) {
+        self.numbers.write().unwrap().insert(msisdn.into(), cap);
+    }
+
+    fn next_unit_f64(&self) -> f64 {
+        let mut x = self.rng_counter.fetch_add(1, Ordering::Relaxed);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (v >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+}
+
+/// Computes lowercase hex-encoded HMAC-SHA512 signature for `payload`.
+pub fn sign_hmac_sha512(secret: &[u8], payload: &[u8]) -> String {
+    let mut mac = HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size");
+    mac.update(payload);
+    let result = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(result.len() * 2);
+    for b in result {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | b':') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < data.len() && data[i] != b'"' {
+        i += 1;
+    }
+    std::str::from_utf8(data.get(start..i)?).ok()
+}
+
+async fn dispatch_webhook(
+    state: Arc<MockState>,
+    target: SocketAddr,
+    secret: String,
+    msg_id: String,
+    msisdn: String,
+    event_type: &'static str,
+) {
+    let body_bytes = Bytes::from(format!(
+        r#"{{"messageId":"{msg_id}","msisdn":"{msisdn}","eventType":"{event_type}"}}"#
+    ));
+    let sig = sign_hmac_sha512(secret.as_bytes(), &body_bytes);
+
+    let slot_idx = (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % 8;
+    let mut sender = {
+        let mut pool = state.webhook_pool.lock().await;
+        let need_conn = match pool[slot_idx].as_ref() {
+            Some(s) => s.is_closed(),
+            None => true,
+        };
+        if need_conn {
+            if let Ok(s) = connect_h2(target).await {
+                pool[slot_idx] = Some(s);
+            }
+        }
+        match pool[slot_idx].as_ref() {
+            Some(s) => s.clone(),
+            None => return,
+        }
+    };
+
+    if sender.ready().await.is_err() {
+        if let Ok(fresh) = connect_h2(target).await {
+            let mut pool = state.webhook_pool.lock().await;
+            pool[slot_idx] = Some(fresh.clone());
+            sender = fresh;
+            if sender.ready().await.is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/webhooks/rbm")
+        .header("content-type", "application/json")
+        .header("x-goog-signature", sig)
+        .body(Full::new(body_bytes))
+        .unwrap();
+
+    if let Ok(resp) = sender.send_request(req).await {
+        let mut b = resp.into_body();
+        while let Some(Ok(_)) = b.frame().await {}
+        state.webhooks_sent.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn connect_h2(target: SocketAddr) -> anyhow::Result<SendRequest<Full<Bytes>>> {
+    let stream = TcpStream::connect(target).await?;
+    stream.set_nodelay(true)?;
+    let (sender, conn) = client_http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
+        .handshake(TokioIo::new(stream))
+        .await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
 }
 
 async fn handle_request(
     req: Request<Incoming>,
-    metrics: Arc<MockMetrics>,
+    state: Arc<MockState>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/health") => Ok(Response::builder()
@@ -37,8 +224,12 @@ async fn handle_request(
             .body(Full::new(Bytes::from_static(HEALTH_OK)))
             .unwrap()),
         (&Method::GET, "/metrics") => {
-            let count = metrics.accepted_requests.load(Ordering::Relaxed);
-            let body = format!(r#"{{"accepted_requests":{count}}}"#);
+            let body = format!(
+                r#"{{"accepted_requests":{},"injected_errors":{},"webhooks_sent":{}}}"#,
+                state.accepted_requests.load(Ordering::Relaxed),
+                state.injected_errors.load(Ordering::Relaxed),
+                state.webhooks_sent.load(Ordering::Relaxed),
+            );
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
@@ -46,14 +237,103 @@ async fn handle_request(
                 .unwrap())
         }
         (&Method::POST, _) => {
-            // Drain incoming request frames without accumulating into a new buffer.
-            let mut body = req.into_body();
-            while let Some(frame) = body.frame().await {
-                if frame.is_err() {
-                    break;
+            let header_msg_id = req
+                .headers()
+                .get("x-message-id")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => Bytes::new(),
+            };
+
+            let chaos = state.chaos.read().unwrap().clone();
+            if chaos.artificial_latency_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(chaos.artificial_latency_ms)).await;
+            }
+
+            let roll = state.next_unit_f64();
+            if roll < chaos.error_429_rate {
+                state.injected_errors.fetch_add(1, Ordering::Relaxed);
+                return Ok(Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from_static(ERR_429_JSON)))
+                    .unwrap());
+            }
+            if roll < chaos.error_429_rate + chaos.error_503_rate {
+                state.injected_errors.fetch_add(1, Ordering::Relaxed);
+                return Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from_static(ERR_503_JSON)))
+                    .unwrap());
+            }
+
+            let msisdn = extract_json_str(&body_bytes, b"\"msisdn\"")
+                .unwrap_or("unknown")
+                .to_string();
+            let msg_id = header_msg_id
+                .or_else(|| extract_json_str(&body_bytes, b"\"id\"").map(|s| s.to_string()))
+                .unwrap_or_else(|| "msg-0".to_string());
+
+            let cap = state
+                .numbers
+                .read()
+                .unwrap()
+                .get(&msisdn)
+                .copied()
+                .unwrap_or(NumberCapability::RcsActive);
+
+            if cap == NumberCapability::NoRcs {
+                state.injected_errors.fetch_add(1, Ordering::Relaxed);
+                return Ok(Response::builder()
+                    .status(StatusCode::UNPROCESSABLE_ENTITY)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from_static(NO_RCS_JSON)))
+                    .unwrap());
+            }
+
+            state.accepted_requests.fetch_add(1, Ordering::Relaxed);
+
+            if let Some(target) = chaos.webhook_target {
+                let ack_roll = state.next_unit_f64();
+                let is_offline = cap == NumberCapability::OfflineTimeout;
+
+                if !is_offline && ack_roll >= chaos.drop_ack_rate {
+                    let is_late = ack_roll < chaos.drop_ack_rate + chaos.late_ack_rate;
+                    let delay_ms = if is_late { chaos.late_ack_delay_ms } else { 1 };
+                    let st = Arc::clone(&state);
+                    let secret = chaos.hmac_secret.clone();
+                    let send_read = chaos.send_read_receipt;
+
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        dispatch_webhook(
+                            Arc::clone(&st),
+                            target,
+                            secret.clone(),
+                            msg_id.clone(),
+                            msisdn.clone(),
+                            "DELIVERED",
+                        )
+                        .await;
+                        if send_read && !is_late {
+                            dispatch_webhook(st, target, secret, msg_id, msisdn, "READ").await;
+                        }
+                    });
+                } else if is_offline && chaos.late_ack_rate > 0.0 && ack_roll < chaos.late_ack_rate {
+                    let st = Arc::clone(&state);
+                    let secret = chaos.hmac_secret.clone();
+                    let delay_ms = chaos.late_ack_delay_ms;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        dispatch_webhook(st, target, secret, msg_id, msisdn, "DELIVERED").await;
+                    });
                 }
             }
-            metrics.accepted_requests.fetch_add(1, Ordering::Relaxed);
+
             Ok(Response::builder()
                 .status(StatusCode::ACCEPTED)
                 .header("content-type", "application/json")
@@ -69,12 +349,12 @@ async fn handle_request(
 }
 
 /// Starts the HTTP/2 RBM mock server on an already-bound [`TcpListener`].
-pub async fn serve(listener: TcpListener, metrics: Arc<MockMetrics>) -> anyhow::Result<()> {
+pub async fn serve(listener: TcpListener, state: Arc<MockState>) -> anyhow::Result<()> {
     loop {
         let (stream, _peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
-        let metrics = Arc::clone(&metrics);
+        let state = Arc::clone(&state);
 
         tokio::spawn(async move {
             let mut builder = http2::Builder::new(TokioExecutor::new());
@@ -83,7 +363,7 @@ pub async fn serve(listener: TcpListener, metrics: Arc<MockMetrics>) -> anyhow::
                 .initial_stream_window_size(1024 * 1024)
                 .initial_connection_window_size(8 * 1024 * 1024);
 
-            let svc = service_fn(move |req| handle_request(req, Arc::clone(&metrics)));
+            let svc = service_fn(move |req| handle_request(req, Arc::clone(&state)));
             if let Err(err) = builder.serve_connection(io, svc).await {
                 tracing::debug!(error = %err, "HTTP/2 connection closed");
             }
@@ -101,37 +381,79 @@ pub async fn bind_listener(addr: SocketAddr) -> anyhow::Result<(TcpListener, Soc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyper::client::conn::http2 as client_http2;
 
     #[tokio::test]
-    async fn responds_202_accepted_over_http2() {
+    async fn responds_202_and_emits_signed_webhook() {
+        let (wh_listener, wh_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel::<(String, Bytes)>(8);
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = wh_listener.accept().await.unwrap();
+                let tx = wh_tx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let tx = tx.clone();
+                        async move {
+                            let sig = req
+                                .headers()
+                                .get("x-goog-signature")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let _ = tx.send((sig, body)).await;
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let chaos = ChaosConfig {
+            webhook_target: Some(wh_addr),
+            hmac_secret: "test-secret".to_string(),
+            ..Default::default()
+        };
+        let state = Arc::new(MockState::new(chaos));
+        state.set_number("+5511000000000", NumberCapability::NoRcs);
+
         let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let metrics = Arc::new(MockMetrics::default());
-        let server_metrics = Arc::clone(&metrics);
-
+        let srv_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let _ = serve(listener, server_metrics).await;
+            let _ = serve(listener, srv_state).await;
         });
 
-        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream.set_nodelay(true).unwrap();
-        let (mut sender, conn) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        let mut sender = connect_h2(addr).await.unwrap();
 
-        let req = Request::builder()
+        let req1 = Request::builder()
             .method(Method::POST)
             .uri("/v1/phones/+5511999990001/agentMessages")
-            .body(Full::new(Bytes::from_static(br#"{"text":"hello"}"#)))
+            .body(Full::new(Bytes::from_static(
+                br#"{"id":"m1","msisdn":"+5511999990001","text":"hi"}"#,
+            )))
             .unwrap();
+        assert_eq!(sender.send_request(req1).await.unwrap().status(), StatusCode::ACCEPTED);
 
-        let resp = sender.send_request(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&body[..], ACCEPTED_JSON);
-        assert_eq!(metrics.accepted_requests.load(Ordering::Relaxed), 1);
+        let (sig, wh_body) = tokio::time::timeout(Duration::from_secs(2), wh_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig, sign_hmac_sha512(b"test-secret", &wh_body));
+        assert!(std::str::from_utf8(&wh_body).unwrap().contains("DELIVERED"));
+
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/phones/+5511000000000/agentMessages")
+            .body(Full::new(Bytes::from_static(
+                br#"{"id":"m2","msisdn":"+5511000000000","text":"hi"}"#,
+            )))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(req2).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }
