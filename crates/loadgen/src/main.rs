@@ -42,7 +42,7 @@ fn build_payload_pool(count: usize) -> Vec<Bytes> {
     (0..count)
         .map(|i| {
             let s = format!(
-                r#"{{"id":"msg-{i:06}","msisdn":"+551199999{:04}","text":"Motor RCS Fase 1 Benchmark"}}"#,
+                r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Fase 2 Chaos Benchmark"}}"#,
                 i % 10000
             );
             Bytes::from(s)
