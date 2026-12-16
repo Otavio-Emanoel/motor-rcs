@@ -46,6 +46,100 @@ services:
       timeout: 5s
       retries: 15
 
+  rbm-mock:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.rust
+      args:
+        BIN_NAME: rbm-mock
+    container_name: motor-rcs-rbm-mock
+    restart: unless-stopped
+    command:
+      - "--bind=0.0.0.0:8081"
+      - "--webhook-target=motor-rust:18080"
+    ports:
+      - "18081:8081"
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  smpp-mock:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.rust
+      args:
+        BIN_NAME: smpp-mock
+    container_name: motor-rcs-smpp-mock
+    restart: unless-stopped
+    command:
+      - "--bind=0.0.0.0:2775"
+      - "--dlr-delay-ms=5"
+    ports:
+      - "2775:2775"
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/2775' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  motor-rust:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.rust
+      args:
+        BIN_NAME: engine-core
+    container_name: motor-rcs-engine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      rbm-mock:
+        condition: service_healthy
+      smpp-mock:
+        condition: service_healthy
+    command:
+      - "--bind=0.0.0.0:18080"
+      - "--rbm-addr=rbm-mock:8081"
+      - "--smpp-addr=smpp-mock:2775"
+      - "--rcs-timeout-ms=3000"
+      - "--wal-dir=/var/lib/motor-rcs/wal"
+      - "--database-url=postgres://motor:motor_password@postgres:5432/motor_rcs"
+      - "--clickhouse-addr=clickhouse:8123"
+    ports:
+      - "18080:18080"
+    volumes:
+      - wal_data:/var/lib/motor-rcs/wal
+    mem_limit: 300m
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:18080/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web-ui:
+    build:
+      context: ./web-ui
+      dockerfile: Dockerfile
+    container_name: motor-rcs-web-ui
+    restart: unless-stopped
+    depends_on:
+      motor-rust:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    mem_limit: 256m
+
 volumes:
   pg_data:
   ch_data:
+  wal_data:

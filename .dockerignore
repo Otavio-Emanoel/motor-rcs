@@ -1,0 +1,7 @@
+target/
+.git/
+web-ui/node_modules/
+web-ui/.next/
+wal-data/
+*.wal
+*.log
