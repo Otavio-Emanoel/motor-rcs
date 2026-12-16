@@ -30,6 +30,8 @@ pub struct EngineMetrics {
     pub rbm_errors: AtomicU64,
     pub ring_full: AtomicU64,
     pub wal_errors: AtomicU64,
+    pub duplicate_idempotency: AtomicU64,
+    pub rate_limited: AtomicU64,
 }
 
 /// Handle used by the HTTP/2 edge server to push messages into a worker's ring buffer.

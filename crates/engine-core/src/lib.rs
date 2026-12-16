@@ -1,14 +1,18 @@
 //! `engine-core`: High-throughput Shared-Nothing RCS/SMS messaging engine.
 
+pub mod idempotency;
+pub mod rate_limit;
 pub mod rbm_pool;
 pub mod ring;
 pub mod routing;
 pub mod worker;
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -20,20 +24,48 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::idempotency::RotatingIdempotencyFilter;
+use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
 use crate::worker::{EngineMetrics, QueuedMessage, WorkerHandle};
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
 static BAD_REQUEST_BODY: &[u8] = br#"{"error":"missing_msisdn"}"#;
+static DUPLICATE_BODY: &[u8] = br#"{"error":"duplicate_idempotency_key"}"#;
+static RATE_LIMIT_BODY: &[u8] = br#"{"error":"rate_limit_exceeded"}"#;
 static OVERLOADED_BODY: &[u8] = br#"{"error":"ring_buffer_full"}"#;
 static WAL_ERR_BODY: &[u8] = br#"{"error":"wal_persistence_error"}"#;
 static NOT_FOUND_BODY: &[u8] = br#"{"error":"not_found"}"#;
 static HEALTH_BODY: &[u8] = b"ok";
 
+thread_local! {
+    static LOCAL_LIMITER: RefCell<Option<ThreadLocalRateLimiter>> = const { RefCell::new(None) };
+}
+
 /// Shared state for the HTTP/2 ingestion edge server.
 pub struct EngineState {
     pub workers: Vec<WorkerHandle>,
     pub metrics: Arc<EngineMetrics>,
+    pub idempotency: Arc<RotatingIdempotencyFilter>,
+    pub rate_limit_burst: f64,
+    pub rate_limit_tps: f64,
+}
+
+impl EngineState {
+    /// Creates an [`EngineState`] with default idempotency filter and high default rate limit.
+    pub fn new(workers: Vec<WorkerHandle>, metrics: Arc<EngineMetrics>) -> Self {
+        Self {
+            workers,
+            metrics,
+            idempotency: Arc::new(RotatingIdempotencyFilter::new(
+                500_000,
+                0.001,
+                Duration::from_secs(300),
+            )),
+            rate_limit_burst: 500_000.0,
+            rate_limit_tps: 500_000.0,
+        }
+    }
 }
 
 fn static_response(status: StatusCode, content_type: &'static str, body: &'static [u8]) -> Response<Full<Bytes>> {
@@ -52,12 +84,14 @@ async fn handle_http(
         (&Method::GET, "/health") => Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY)),
         (&Method::GET, "/metrics") => {
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"rbm_errors":{},"ring_full":{},"wal_errors":{}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.rbm_errors.load(Ordering::Relaxed),
                 state.metrics.ring_full.load(Ordering::Relaxed),
                 state.metrics.wal_errors.load(Ordering::Relaxed),
+                state.metrics.duplicate_idempotency.load(Ordering::Relaxed),
+                state.metrics.rate_limited.load(Ordering::Relaxed),
             );
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -66,6 +100,41 @@ async fn handle_http(
                 .unwrap())
         }
         (&Method::POST, "/v1/messages") => {
+            if let Some(idem_key) = req.headers().get("idempotency-key") {
+                if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
+                    state
+                        .metrics
+                        .duplicate_idempotency
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::CONFLICT,
+                        "application/json",
+                        DUPLICATE_BODY,
+                    ));
+                }
+            }
+
+            let client_id = req
+                .headers()
+                .get("x-client-id")
+                .map(|v| v.as_bytes())
+                .unwrap_or(b"default");
+            let allowed = LOCAL_LIMITER.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let limiter = opt.get_or_insert_with(|| {
+                    ThreadLocalRateLimiter::new(state.rate_limit_burst, state.rate_limit_tps)
+                });
+                limiter.allow(client_id)
+            });
+            if !allowed {
+                state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "application/json",
+                    RATE_LIMIT_BODY,
+                ));
+            }
+
             let body_bytes = match req.into_body().collect().await {
                 Ok(collected) => collected.to_bytes(),
                 Err(_) => {
@@ -215,10 +284,7 @@ mod tests {
         .unwrap();
 
         let (eng_listener, eng_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let state = Arc::new(EngineState {
-            workers,
-            metrics: Arc::clone(&metrics),
-        });
+        let state = Arc::new(EngineState::new(workers, Arc::clone(&metrics)));
         tokio::spawn(async move {
             let _ = serve(eng_listener, state).await;
         });
@@ -247,6 +313,31 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(rbm_hits.load(Ordering::Relaxed), 1);
+
+        // Duplicate Idempotency-Key must be rejected with 409 Conflict
+        let idem = uuid::Uuid::now_v7().to_string();
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .header("idempotency-key", &idem)
+            .body(Full::new(Bytes::from_static(
+                br#"{"msisdn":"+5511999990001","text":"idem"}"#,
+            )))
+            .unwrap();
+        assert_eq!(sender.send_request(req1).await.unwrap().status(), StatusCode::ACCEPTED);
+
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .header("idempotency-key", &idem)
+            .body(Full::new(Bytes::from_static(
+                br#"{"msisdn":"+5511999990001","text":"idem"}"#,
+            )))
+            .unwrap();
+        assert_eq!(sender.send_request(req2).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(metrics.duplicate_idempotency.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(&wal_dir);
     }

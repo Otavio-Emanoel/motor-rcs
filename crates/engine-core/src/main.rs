@@ -77,6 +77,6 @@ async fn main() -> anyhow::Result<()> {
         "engine-core HTTP/2 server listening"
     );
 
-    let state = Arc::new(EngineState { workers, metrics });
+    let state = Arc::new(EngineState::new(workers, metrics));
     serve(listener, state).await
 }
