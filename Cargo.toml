@@ -5,6 +5,7 @@ members = [
     "crates/rbm-mock",
     "crates/engine-core",
     "crates/loadgen",
+    "crates/timing-wheel",
 ]
 
 [workspace.package]
