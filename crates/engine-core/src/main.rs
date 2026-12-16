@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use engine_core::oltp::OltpCache;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
 use engine_core::{bind_listener, serve, EngineState};
 use tracing_subscriber::EnvFilter;
@@ -42,6 +43,9 @@ struct Args {
 
     #[arg(long, default_value_t = true)]
     wal_sync: bool,
+
+    #[arg(long)]
+    database_url: Option<String>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -89,6 +93,25 @@ async fn main() -> anyhow::Result<()> {
         "engine-core HTTP/2 server listening"
     );
 
-    let state = Arc::new(EngineState::new(workers, metrics, args.hmac_secret));
+    let oltp = if let Some(ref db_url) = args.database_url {
+        let (cache, pool) = OltpCache::connect_and_load(db_url).await?;
+        tracing::info!(
+            clients = cache.clients.len(),
+            api_keys = cache.api_keys.len(),
+            campaigns = cache.campaigns.len(),
+            "loaded OLTP cache from PostgreSQL 16"
+        );
+        OltpCache::spawn_refresh_loop(Arc::clone(&cache), pool, Duration::from_secs(10));
+        cache
+    } else {
+        OltpCache::with_defaults()
+    };
+
+    let state = Arc::new(EngineState::with_oltp(
+        workers,
+        metrics,
+        args.hmac_secret,
+        oltp,
+    ));
     serve(listener, state).await
 }

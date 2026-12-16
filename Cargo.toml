@@ -34,6 +34,8 @@ fastbloom = "0.14"
 uuid = { version = "1", features = ["v7"] }
 hmac = "0.12"
 sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }
+dashmap = "6"
 
 [profile.release]
 opt-level = 3

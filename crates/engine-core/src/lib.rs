@@ -3,6 +3,7 @@
 pub mod dlq;
 pub mod fsm;
 pub mod idempotency;
+pub mod oltp;
 pub mod rate_limit;
 pub mod rbm_pool;
 pub mod ring;
@@ -28,6 +29,7 @@ use tokio::sync::oneshot;
 
 use crate::fsm::verify_hmac_sha512;
 use crate::idempotency::RotatingIdempotencyFilter;
+use crate::oltp::OltpCache;
 use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
 use crate::worker::{EngineMetrics, RbmWebhookEvent, WorkerCommand, WorkerHandle};
@@ -52,6 +54,7 @@ pub struct EngineState {
     pub workers: Vec<WorkerHandle>,
     pub metrics: Arc<EngineMetrics>,
     pub idempotency: Arc<RotatingIdempotencyFilter>,
+    pub oltp: Arc<OltpCache>,
     pub rate_limit_burst: f64,
     pub rate_limit_tps: f64,
     pub hmac_secret: Vec<u8>,
@@ -60,7 +63,21 @@ pub struct EngineState {
 
 impl EngineState {
     /// Creates an [`EngineState`] with default idempotency filter and high default rate limit.
-    pub fn new(workers: Vec<WorkerHandle>, metrics: Arc<EngineMetrics>, hmac_secret: String) -> Self {
+    pub fn new(
+        workers: Vec<WorkerHandle>,
+        metrics: Arc<EngineMetrics>,
+        hmac_secret: String,
+    ) -> Self {
+        Self::with_oltp(workers, metrics, hmac_secret, OltpCache::with_defaults())
+    }
+
+    /// Creates an [`EngineState`] backed by a pre-loaded [`OltpCache`].
+    pub fn with_oltp(
+        workers: Vec<WorkerHandle>,
+        metrics: Arc<EngineMetrics>,
+        hmac_secret: String,
+        oltp: Arc<OltpCache>,
+    ) -> Self {
         Self {
             workers,
             metrics,
@@ -69,6 +86,7 @@ impl EngineState {
                 0.001,
                 Duration::from_secs(300),
             )),
+            oltp,
             rate_limit_burst: 500_000.0,
             rate_limit_tps: 500_000.0,
             hmac_secret: hmac_secret.into_bytes(),
@@ -205,11 +223,21 @@ async fn handle_http(
                 }
             }
 
-            let client_id = req
+            let resolved_client = req
                 .headers()
-                .get("x-client-id")
-                .map(|v| v.as_bytes())
-                .unwrap_or(b"default");
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|k| state.oltp.resolve_client_by_api_key(k));
+            let client_id_owned;
+            let client_id: &[u8] = if let Some(cid) = resolved_client {
+                client_id_owned = cid;
+                client_id_owned.as_bytes()
+            } else {
+                req.headers()
+                    .get("x-client-id")
+                    .map(|v| v.as_bytes())
+                    .unwrap_or(b"default")
+            };
             let allowed = LOCAL_LIMITER.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let limiter = opt.get_or_insert_with(|| {
