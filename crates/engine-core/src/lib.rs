@@ -8,6 +8,7 @@ pub mod rate_limit;
 pub mod rbm_pool;
 pub mod ring;
 pub mod routing;
+pub mod telemetry;
 pub mod worker;
 
 use std::cell::RefCell;
@@ -408,6 +409,7 @@ mod tests {
                 rbm_pool_size: 2,
                 smpp_addr: None,
                 rcs_timeout: Duration::from_secs(30),
+                telemetry: None,
             },
             Arc::clone(&metrics),
         )

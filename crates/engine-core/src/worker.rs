@@ -17,11 +17,13 @@ use smpp_client::SmppClient;
 use timing_wheel::TimingWheel;
 use tokio::sync::{oneshot, Notify};
 use wal::{WalConfig, WalWriter};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::dlq::DeadLetterQueue;
 use crate::fsm::{rcs_payload_to_sms_text, MessageEntry, MessageState, WebhookOutcome};
 use crate::rbm_pool::{RbmClientPool, RbmOutcome};
 use crate::ring::LockFreeRingBuffer;
+use crate::telemetry::{TelemetryCollector, TelemetryEvent};
 
 /// Webhook event types emitted by RBM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,7 @@ pub struct WorkerConfig {
     pub rbm_pool_size: usize,
     pub smpp_addr: Option<SocketAddr>,
     pub rcs_timeout: Duration,
+    pub telemetry: Option<Arc<TelemetryCollector>>,
 }
 
 /// Spawns `num_workers` OS threads pinned to available CPU cores.
@@ -181,10 +184,25 @@ struct WorkerLocalState {
     dlq: DeadLetterQueue,
     metrics: Arc<EngineMetrics>,
     smpp: Option<Arc<SmppClient>>,
+    telemetry: Arc<TelemetryCollector>,
     rcs_timeout: Duration,
 }
 
 impl WorkerLocalState {
+    #[inline]
+    fn emit_event(&self, msg_id: &str, msisdn: &str, channel: &'static str, status: &'static str) {
+        self.telemetry.emit(TelemetryEvent {
+            message_id: msg_id.to_string(),
+            campaign_id: "camp-default",
+            client_id: "default",
+            msisdn_hash: xxh3_64(msisdn.as_bytes()),
+            channel,
+            status,
+            latency_us: 150,
+            timestamp_ms: TelemetryEvent::now_ms(),
+        });
+    }
+
     fn trigger_fallback(&mut self, msg_id: &str) {
         let Some(entry) = self.fsm.get_mut(msg_id) else {
             return;
@@ -206,15 +224,35 @@ impl WorkerLocalState {
         let sms_text = rcs_payload_to_sms_text(&payload);
         let msg_id_owned = msg_id.to_string();
         let metrics = Arc::clone(&self.metrics);
+        let telemetry = Arc::clone(&self.telemetry);
+        let msisdn_hash = xxh3_64(msisdn.as_bytes());
+        telemetry.emit(TelemetryEvent {
+            message_id: msg_id_owned.clone(),
+            campaign_id: "camp-default",
+            client_id: "default",
+            msisdn_hash,
+            channel: "SMS",
+            status: "FALLBACK_SMS",
+            latency_us: 200,
+            timestamp_ms: TelemetryEvent::now_ms(),
+        });
 
         if let Some(smpp) = self.smpp.as_ref().map(Arc::clone) {
             if entry.mark_sent_sms() {
                 metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
+                telemetry.emit(TelemetryEvent {
+                    message_id: msg_id_owned.clone(),
+                    campaign_id: "camp-default",
+                    client_id: "default",
+                    msisdn_hash,
+                    channel: "SMS",
+                    status: "SENT_SMS",
+                    latency_us: 250,
+                    timestamp_ms: TelemetryEvent::now_ms(),
+                });
                 tokio::task::spawn_local(async move {
                     match smpp.submit_sm("MotorRCS", &msisdn, sms_text.as_bytes()).await {
-                        Ok(_resp) => {
-                            // DeliveredSms will be marked when DLR arrives (or kept clean)
-                        }
+                        Ok(_resp) => {}
                         Err(err) => {
                             tracing::debug!(msg_id = %msg_id_owned, error = %err, "SMPP fallback submit_sm failed");
                         }
@@ -249,13 +287,29 @@ async fn run_worker_loop(
     let rbm_pool = Arc::new(RbmClientPool::new(config.rbm_addr, config.rbm_pool_size));
     rbm_pool.warmup().await;
 
+    let telemetry = config
+        .telemetry
+        .clone()
+        .unwrap_or_else(TelemetryCollector::noop);
+
     let smpp = if let Some(smpp_addr) = config.smpp_addr {
         match SmppClient::connect(smpp_addr, &format!("motor-{worker_id}"), "secret", 256).await {
             Ok((client, mut dlr_rx)) => {
                 let m = Arc::clone(&metrics);
+                let tel = Arc::clone(&telemetry);
                 tokio::task::spawn_local(async move {
-                    while let Some(_dlr) = dlr_rx.recv().await {
+                    while let Some(dlr) = dlr_rx.recv().await {
                         m.delivered_sms.fetch_add(1, Ordering::Relaxed);
+                        tel.emit(TelemetryEvent {
+                            message_id: dlr.source,
+                            campaign_id: "camp-default",
+                            client_id: "default",
+                            msisdn_hash: xxh3_64(dlr.destination.as_bytes()),
+                            channel: "SMS",
+                            status: "DELIVERED_SMS",
+                            latency_us: 1000,
+                            timestamp_ms: TelemetryEvent::now_ms(),
+                        });
                     }
                 });
                 Some(Arc::new(client))
@@ -275,6 +329,7 @@ async fn run_worker_loop(
         dlq: DeadLetterQueue::new(50, 2000, 3),
         metrics: Arc::clone(&metrics),
         smpp,
+        telemetry,
         rcs_timeout: config.rcs_timeout,
     }));
 
@@ -323,10 +378,17 @@ async fn run_worker_loop(
                             if let Some(h) = maybe_timer {
                                 st.wheel.cancel(h);
                             }
+                            let msisdn_copy = st
+                                .fsm
+                                .get(&msg_id)
+                                .map(|e| e.msisdn.clone())
+                                .unwrap_or_default();
                             if is_delivered {
                                 st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
+                                st.emit_event(&msg_id, &msisdn_copy, "RCS", "DELIVERED_RCS");
                             } else {
                                 st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
+                                st.emit_event(&msg_id, &msisdn_copy, "RCS", "READ_RCS");
                                 st.fsm.remove(&msg_id);
                             }
                         }
@@ -410,6 +472,7 @@ async fn run_worker_loop(
 
                         {
                             let mut st = st_rc.borrow_mut();
+                            st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
                             st.fsm.insert(
                                 msg_id.clone(),
                                 MessageEntry::new(msisdn.clone(), payload.clone()),
@@ -425,13 +488,13 @@ async fn run_worker_loop(
                                     m_rbm.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
                                     let mut st = st_inner.borrow_mut();
                                     let timeout = st.rcs_timeout;
-                                    if let Some(entry) = st.fsm.get_mut(&msg_id) {
-                                        if entry.state == MessageState::Queued {
-                                            let handle = st.wheel.schedule(timeout, msg_id.clone());
-                                            if let Some(e) = st.fsm.get_mut(&msg_id) {
-                                                e.mark_sent_rcs(handle);
-                                            }
+                                    let msisdn_opt = st.fsm.get(&msg_id).map(|e| (e.state, e.msisdn.clone()));
+                                    if let Some((MessageState::Queued, msisdn_val)) = msisdn_opt {
+                                        let handle = st.wheel.schedule(timeout, msg_id.clone());
+                                        if let Some(e) = st.fsm.get_mut(&msg_id) {
+                                            e.mark_sent_rcs(handle);
                                         }
+                                        st.emit_event(&msg_id, &msisdn_val, "RCS", "SENT_RCS");
                                     }
                                 }
                                 Ok(RbmOutcome::NoRcs) => {
@@ -442,10 +505,11 @@ async fn run_worker_loop(
                                     m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
                                     let mut st = st_inner.borrow_mut();
                                     st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
-                                    if !st.dlq.push(msg_id.clone(), msisdn, payload, 0) {
+                                    if !st.dlq.push(msg_id.clone(), msisdn.clone(), payload, 0) {
                                         if let Some(e) = st.fsm.get_mut(&msg_id) {
                                             e.mark_failed();
                                         }
+                                        st.emit_event(&msg_id, &msisdn, "RCS", "FAILED");
                                         st.metrics.failed.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }

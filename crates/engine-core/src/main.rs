@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use engine_core::oltp::OltpCache;
+use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
 use engine_core::{bind_listener, serve, EngineState};
 use tracing_subscriber::EnvFilter;
@@ -46,6 +47,15 @@ struct Args {
 
     #[arg(long)]
     database_url: Option<String>,
+
+    #[arg(long)]
+    clickhouse_addr: Option<String>,
+
+    #[arg(long, default_value = "motor")]
+    clickhouse_user: String,
+
+    #[arg(long, default_value = "motor_password")]
+    clickhouse_password: String,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -63,6 +73,17 @@ async fn main() -> anyhow::Result<()> {
         .clamp(1, 4);
     let num_workers = args.workers.unwrap_or(detected_cores).max(1);
 
+    let telemetry = if let Some(ref ch_addr) = args.clickhouse_addr {
+        tracing::info!(clickhouse = %ch_addr, "starting async ClickHouse bulk telemetry flusher");
+        TelemetryCollector::start(
+            ch_addr.clone(),
+            args.clickhouse_user.clone(),
+            args.clickhouse_password.clone(),
+        )
+    } else {
+        TelemetryCollector::noop()
+    };
+
     let metrics = Arc::new(EngineMetrics::default());
     let workers = spawn_workers(
         num_workers,
@@ -79,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
             rbm_pool_size: args.rbm_pool_size,
             smpp_addr: args.smpp_addr,
             rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
+            telemetry: Some(telemetry),
         },
         Arc::clone(&metrics),
     )?;
