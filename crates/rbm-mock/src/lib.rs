@@ -47,7 +47,7 @@ pub struct ChaosConfig {
     pub drop_ack_rate: f64,
     pub late_ack_rate: f64,
     pub late_ack_delay_ms: u64,
-    pub webhook_target: Option<SocketAddr>,
+    pub webhook_target: Option<String>,
     pub hmac_secret: String,
     pub send_read_receipt: bool,
 }
@@ -142,12 +142,19 @@ fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
 
 async fn dispatch_webhook(
     state: Arc<MockState>,
-    target: SocketAddr,
+    target_str: String,
     secret: String,
     msg_id: String,
     msisdn: String,
     event_type: &'static str,
 ) {
+    let target: SocketAddr = match tokio::net::lookup_host(&target_str).await {
+        Ok(mut addrs) => match addrs.next() {
+            Some(a) => a,
+            None => return,
+        },
+        Err(_) => return,
+    };
     let body_bytes = Bytes::from(format!(
         r#"{{"messageId":"{msg_id}","msisdn":"{msisdn}","eventType":"{event_type}"}}"#
     ));
@@ -341,7 +348,7 @@ async fn handle_request(
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         dispatch_webhook(
                             Arc::clone(&st),
-                            target,
+                            target.clone(),
                             secret.clone(),
                             msg_id.clone(),
                             msisdn.clone(),
@@ -444,7 +451,7 @@ mod tests {
         });
 
         let chaos = ChaosConfig {
-            webhook_target: Some(wh_addr),
+            webhook_target: Some(wh_addr.to_string()),
             hmac_secret: "test-secret".to_string(),
             ..Default::default()
         };

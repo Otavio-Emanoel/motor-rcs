@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use clap::Parser;
@@ -46,15 +46,6 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
     let (listener, local) = bind_listener(args.bind).await?;
-    let webhook_target = match args.webhook_target {
-        Some(ref s) => Some(
-            s.to_socket_addrs()?
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("failed to resolve webhook_target: {s}"))?,
-        ),
-        None => None,
-    };
-
     let state = Arc::new(MockState::new(ChaosConfig {
         artificial_latency_ms: args.artificial_latency_ms,
         error_429_rate: args.error_429_rate,
@@ -62,11 +53,11 @@ async fn main() -> anyhow::Result<()> {
         drop_ack_rate: args.drop_ack_rate,
         late_ack_rate: args.late_ack_rate,
         late_ack_delay_ms: args.late_ack_delay_ms,
-        webhook_target,
+        webhook_target: args.webhook_target.clone(),
         hmac_secret: args.hmac_secret,
         send_read_receipt: false,
     }));
 
-    tracing::info!(addr = %local, webhook_target = ?webhook_target, "rbm-mock HTTP/2 server listening");
+    tracing::info!(addr = %local, webhook_target = ?args.webhook_target, "rbm-mock HTTP/2 server listening");
     serve(listener, state).await
 }
