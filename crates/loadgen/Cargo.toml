@@ -1,0 +1,16 @@
+[package]
+name = "loadgen"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+hdrhistogram = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }

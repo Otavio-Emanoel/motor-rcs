@@ -1,0 +1,11 @@
+[package]
+name = "wal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+lz4_flex = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

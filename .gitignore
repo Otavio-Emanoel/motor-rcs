@@ -1,0 +1,22 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# WAL / Runtime data
+*.wal
+*.log
+/data/
+/wal-data/
+
+# Docker / Env
+.env
+.env.local
+docker-compose.override.yml
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
