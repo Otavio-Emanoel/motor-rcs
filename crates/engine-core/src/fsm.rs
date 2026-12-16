@@ -1,0 +1,266 @@
+//! Strict Finite State Machine (FSM) for message lifecycle, HMAC-SHA512 webhook
+//! verification, and RCS-to-SMS plain-text sanitization.
+
+use hmac::{Hmac, Mac};
+use sha2::Sha512;
+use timing_wheel::TimerHandle;
+
+type HmacSha512 = Hmac<Sha512>;
+
+/// Strict message lifecycle states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageState {
+    Queued,
+    SentRcs,
+    DeliveredRcs,
+    ReadRcs,
+    FallbackSms,
+    SentSms,
+    DeliveredSms,
+    Failed,
+}
+
+/// Per-message state entry stored thread-locally in the owning worker.
+pub struct MessageEntry {
+    pub state: MessageState,
+    pub msisdn: String,
+    pub payload: bytes::Bytes,
+    pub timer: Option<TimerHandle>,
+}
+
+/// Outcome of applying an RCS webhook event to the FSM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookOutcome {
+    Accepted(Option<TimerHandle>),
+    Discarded,
+}
+
+impl MessageEntry {
+    pub fn new(msisdn: String, payload: bytes::Bytes) -> Self {
+        Self {
+            state: MessageState::Queued,
+            msisdn,
+            payload,
+            timer: None,
+        }
+    }
+
+    /// Transitions `Queued -> SentRcs`.
+    pub fn mark_sent_rcs(&mut self, timer: TimerHandle) -> bool {
+        if self.state != MessageState::Queued {
+            return false;
+        }
+        self.state = MessageState::SentRcs;
+        self.timer = Some(timer);
+        true
+    }
+
+    /// Handles an incoming RCS `DELIVERED` webhook.
+    /// Returns `WebhookOutcome::Accepted(Option<TimerHandle>)` if accepted (with the timer to cancel),
+    /// or `WebhookOutcome::Discarded` if the message already entered `FALLBACK_SMS`.
+    pub fn on_rcs_delivered(&mut self) -> WebhookOutcome {
+        match self.state {
+            MessageState::Queued | MessageState::SentRcs => {
+                self.state = MessageState::DeliveredRcs;
+                WebhookOutcome::Accepted(self.timer.take())
+            }
+            MessageState::DeliveredRcs | MessageState::ReadRcs => WebhookOutcome::Accepted(None),
+            MessageState::FallbackSms
+            | MessageState::SentSms
+            | MessageState::DeliveredSms
+            | MessageState::Failed => WebhookOutcome::Discarded,
+        }
+    }
+
+    /// Handles an incoming RCS `READ` webhook.
+    pub fn on_rcs_read(&mut self) -> WebhookOutcome {
+        match self.state {
+            MessageState::SentRcs | MessageState::DeliveredRcs => {
+                self.state = MessageState::ReadRcs;
+                WebhookOutcome::Accepted(self.timer.take())
+            }
+            MessageState::ReadRcs => WebhookOutcome::Accepted(None),
+            MessageState::Queued
+            | MessageState::FallbackSms
+            | MessageState::SentSms
+            | MessageState::DeliveredSms
+            | MessageState::Failed => WebhookOutcome::Discarded,
+        }
+    }
+
+    /// Transitions `Queued | SentRcs -> FallbackSms` on timeout or RCS failure.
+    /// Returns `false` if already confirmed via RCS or already in fallback.
+    pub fn trigger_fallback(&mut self) -> bool {
+        match self.state {
+            MessageState::Queued | MessageState::SentRcs => {
+                self.state = MessageState::FallbackSms;
+                self.timer = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Transitions `FallbackSms -> SentSms`.
+    pub fn mark_sent_sms(&mut self) -> bool {
+        if self.state == MessageState::FallbackSms {
+            self.state = MessageState::SentSms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions `SentSms -> DeliveredSms`.
+    pub fn mark_delivered_sms(&mut self) -> bool {
+        if self.state == MessageState::SentSms {
+            self.state = MessageState::DeliveredSms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions to `Failed`.
+    pub fn mark_failed(&mut self) {
+        self.state = MessageState::Failed;
+        self.timer = None;
+    }
+}
+
+/// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) against raw body bytes
+/// in constant time before any JSON decoding occurs.
+pub fn verify_hmac_sha512(secret: &[u8], body: &[u8], signature_hex: &str) -> bool {
+    let sig_bytes = match hex_decode(signature_hex.trim()) {
+        Some(b) => b,
+        None => return false,
+    };
+    let mut mac = HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size");
+    mac.update(body);
+    mac.verify_slice(&sig_bytes).is_ok()
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Extracts and sanitizes rich RCS JSON payload into plain SMS text (<= 160 chars).
+pub fn rcs_payload_to_sms_text(payload: &[u8]) -> String {
+    let raw = extract_json_field(payload, b"\"text\"")
+        .or_else(|| extract_json_field(payload, b"\"description\""))
+        .or_else(|| extract_json_field(payload, b"\"title\""))
+        .or_else(|| extract_json_field(payload, b"\"body\""))
+        .unwrap_or("Mensagem RCS");
+
+    let mut sanitized = String::with_capacity(raw.len().min(160));
+    for ch in raw.chars() {
+        if sanitized.len() >= 160 {
+            break;
+        }
+        if ch.is_control() {
+            sanitized.push(' ');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
+
+fn extract_json_field<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | b':') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < data.len() && data[i] != b'"' {
+        i += 1;
+    }
+    std::str::from_utf8(data.get(start..i)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use timing_wheel::TimingWheel;
+
+    #[test]
+    fn late_rcs_webhook_is_discarded_after_fallback_sms() {
+        let mut wheel = TimingWheel::with_capacity(16);
+        let handle = wheel.schedule(Duration::from_secs(30), "m1".to_string());
+        let mut entry = MessageEntry::new("+5511999990001".into(), bytes::Bytes::from_static(b"{}"));
+
+        assert!(entry.mark_sent_rcs(handle));
+        assert!(entry.trigger_fallback());
+        assert_eq!(entry.state, MessageState::FallbackSms);
+
+        // Late RCS DELIVERED webhook must be rejected
+        assert_eq!(entry.on_rcs_delivered(), WebhookOutcome::Discarded);
+        assert_eq!(entry.on_rcs_read(), WebhookOutcome::Discarded);
+        assert_eq!(entry.state, MessageState::FallbackSms);
+    }
+
+    #[test]
+    fn rcs_confirmed_prevents_fallback() {
+        let mut wheel = TimingWheel::with_capacity(16);
+        let handle = wheel.schedule(Duration::from_secs(30), "m2".to_string());
+        let mut entry = MessageEntry::new("+5511999990002".into(), bytes::Bytes::from_static(b"{}"));
+
+        assert!(entry.mark_sent_rcs(handle));
+        assert_eq!(entry.on_rcs_delivered(), WebhookOutcome::Accepted(Some(handle)));
+        assert_eq!(entry.state, MessageState::DeliveredRcs);
+
+        // Timeout cannot trigger fallback once RCS is delivered
+        assert!(!entry.trigger_fallback());
+    }
+
+    #[test]
+    fn hmac_sha512_verification_works() {
+        let secret = b"my-secret";
+        let body = br#"{"messageId":"m1","eventType":"DELIVERED"}"#;
+        let mut mac = HmacSha512::new_from_slice(secret).unwrap();
+        mac.update(body);
+        let sig_bytes = mac.finalize().into_bytes();
+        let mut sig_hex = String::new();
+        for b in sig_bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut sig_hex, "{b:02x}");
+        }
+
+        assert!(verify_hmac_sha512(secret, body, &sig_hex));
+        assert!(!verify_hmac_sha512(secret, b"tampered", &sig_hex));
+        assert!(!verify_hmac_sha512(secret, body, "badhex"));
+    }
+
+    #[test]
+    fn sanitizes_rich_rcs_to_plain_sms() {
+        let payload = br#"{"msisdn":"+5511999990001","richCard":{"title":"Promo\nRelampago"}}"#;
+        let sms = rcs_payload_to_sms_text(payload);
+        assert_eq!(sms, "Promo\\nRelampago");
+    }
+}

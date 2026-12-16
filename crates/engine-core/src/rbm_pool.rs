@@ -6,10 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::{self, SendRequest};
-use hyper::{Method, Request};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
+
+/// Outcome of an RBM HTTP/2 dispatch attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RbmOutcome {
+    Accepted,
+    NoRcs,
+    RetryableError(u16),
+}
 
 /// Pool of persistent HTTP/2 connections owned by a single worker runtime.
 pub struct RbmClientPool {
@@ -46,7 +54,7 @@ impl RbmClientPool {
     }
 
     /// Dispatches a message payload over a persistent HTTP/2 connection.
-    pub async fn dispatch(&self, payload: Bytes) -> anyhow::Result<()> {
+    pub async fn dispatch(&self, msg_id: &str, payload: Bytes) -> anyhow::Result<RbmOutcome> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.conns.len();
         let mut sender = {
             let mut guard = self.conns[idx].lock().await;
@@ -72,12 +80,11 @@ impl RbmClientPool {
             .method(Method::POST)
             .uri("/v1/phones/mock/agentMessages")
             .header("content-type", "application/json")
+            .header("x-message-id", msg_id)
             .body(Full::new(payload))?;
 
         let resp = sender.send_request(req).await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("unexpected RBM status: {}", resp.status());
-        }
+        let status = resp.status();
         // Drain response body so the HTTP/2 stream completes cleanly.
         let mut body = resp.into_body();
         while let Some(frame) = body.frame().await {
@@ -85,7 +92,14 @@ impl RbmClientPool {
                 break;
             }
         }
-        Ok(())
+
+        if status.is_success() {
+            Ok(RbmOutcome::Accepted)
+        } else if status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::NOT_FOUND {
+            Ok(RbmOutcome::NoRcs)
+        } else {
+            Ok(RbmOutcome::RetryableError(status.as_u16()))
+        }
     }
 }
 

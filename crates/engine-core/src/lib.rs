@@ -1,5 +1,7 @@
 //! `engine-core`: High-throughput Shared-Nothing RCS/SMS messaging engine.
 
+pub mod dlq;
+pub mod fsm;
 pub mod idempotency;
 pub mod rate_limit;
 pub mod rbm_pool;
@@ -10,7 +12,7 @@ pub mod worker;
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,12 +26,15 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+use crate::fsm::verify_hmac_sha512;
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
-use crate::worker::{EngineMetrics, QueuedMessage, WorkerHandle};
+use crate::worker::{EngineMetrics, RbmWebhookEvent, WorkerCommand, WorkerHandle};
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
+static WEBHOOK_OK_BODY: &[u8] = br#"{"status":"OK"}"#;
+static UNAUTHORIZED_BODY: &[u8] = br#"{"error":"invalid_hmac_signature"}"#;
 static BAD_REQUEST_BODY: &[u8] = br#"{"error":"missing_msisdn"}"#;
 static DUPLICATE_BODY: &[u8] = br#"{"error":"duplicate_idempotency_key"}"#;
 static RATE_LIMIT_BODY: &[u8] = br#"{"error":"rate_limit_exceeded"}"#;
@@ -42,18 +47,20 @@ thread_local! {
     static LOCAL_LIMITER: RefCell<Option<ThreadLocalRateLimiter>> = const { RefCell::new(None) };
 }
 
-/// Shared state for the HTTP/2 ingestion edge server.
+/// Shared state for the HTTP/2 ingestion and webhook edge server.
 pub struct EngineState {
     pub workers: Vec<WorkerHandle>,
     pub metrics: Arc<EngineMetrics>,
     pub idempotency: Arc<RotatingIdempotencyFilter>,
     pub rate_limit_burst: f64,
     pub rate_limit_tps: f64,
+    pub hmac_secret: Vec<u8>,
+    pub next_msg_seq: AtomicU64,
 }
 
 impl EngineState {
     /// Creates an [`EngineState`] with default idempotency filter and high default rate limit.
-    pub fn new(workers: Vec<WorkerHandle>, metrics: Arc<EngineMetrics>) -> Self {
+    pub fn new(workers: Vec<WorkerHandle>, metrics: Arc<EngineMetrics>, hmac_secret: String) -> Self {
         Self {
             workers,
             metrics,
@@ -64,16 +71,39 @@ impl EngineState {
             )),
             rate_limit_burst: 500_000.0,
             rate_limit_tps: 500_000.0,
+            hmac_secret: hmac_secret.into_bytes(),
+            next_msg_seq: AtomicU64::new(1),
         }
     }
 }
 
-fn static_response(status: StatusCode, content_type: &'static str, body: &'static [u8]) -> Response<Full<Bytes>> {
+fn static_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: &'static [u8],
+) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header("content-type", content_type)
         .body(Full::new(Bytes::from_static(body)))
         .unwrap()
+}
+
+fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | b':') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < data.len() && data[i] != b'"' {
+        i += 1;
+    }
+    std::str::from_utf8(data.get(start..i)?).ok()
 }
 
 async fn handle_http(
@@ -84,9 +114,19 @@ async fn handle_http(
         (&Method::GET, "/health") => Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY)),
         (&Method::GET, "/metrics") => {
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
+                state.metrics.delivered_rcs.load(Ordering::Relaxed),
+                state.metrics.read_rcs.load(Ordering::Relaxed),
+                state.metrics.fallback_sms.load(Ordering::Relaxed),
+                state.metrics.sent_sms.load(Ordering::Relaxed),
+                state.metrics.delivered_sms.load(Ordering::Relaxed),
+                state.metrics.late_rcs_discarded.load(Ordering::Relaxed),
+                state.metrics.hmac_invalid.load(Ordering::Relaxed),
+                state.metrics.dlq_enqueued.load(Ordering::Relaxed),
+                state.metrics.failed.load(Ordering::Relaxed),
+                state.metrics.duplicate_deliveries.load(Ordering::Relaxed),
                 state.metrics.rbm_errors.load(Ordering::Relaxed),
                 state.metrics.ring_full.load(Ordering::Relaxed),
                 state.metrics.wal_errors.load(Ordering::Relaxed),
@@ -98,6 +138,57 @@ async fn handle_http(
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from(body)))
                 .unwrap())
+        }
+        (&Method::POST, "/v1/webhooks/rbm") => {
+            let sig = req
+                .headers()
+                .get("x-goog-signature")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                }
+            };
+
+            if !verify_hmac_sha512(&state.hmac_secret, &body_bytes, &sig) {
+                state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    UNAUTHORIZED_BODY,
+                ));
+            }
+
+            let Some(msisdn) = extract_msisdn(&body_bytes) else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            };
+            let msg_id = extract_json_str(&body_bytes, b"\"messageId\"")
+                .unwrap_or("unknown")
+                .to_string();
+            let event = match extract_json_str(&body_bytes, b"\"eventType\"") {
+                Some("READ") => RbmWebhookEvent::Read,
+                _ => RbmWebhookEvent::Delivered,
+            };
+
+            let worker_idx = worker_id_for_msisdn(msisdn, state.workers.len());
+            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook { msg_id, event });
+            Ok(static_response(
+                StatusCode::OK,
+                "application/json",
+                WEBHOOK_OK_BODY,
+            ))
         }
         (&Method::POST, "/v1/messages") => {
             if let Some(idem_key) = req.headers().get("idempotency-key") {
@@ -146,7 +237,7 @@ async fn handle_http(
                 }
             };
 
-            let msisdn = match extract_msisdn(&body_bytes) {
+            let msisdn_bytes = match extract_msisdn(&body_bytes) {
                 Some(m) => m,
                 None => {
                     return Ok(static_response(
@@ -156,15 +247,24 @@ async fn handle_http(
                     ));
                 }
             };
+            let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+            let msg_id = extract_json_str(&body_bytes, b"\"id\"")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                    format!("msg-{seq}")
+                });
 
-            let worker_idx = worker_id_for_msisdn(msisdn, state.workers.len());
+            let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
             let (tx, rx) = oneshot::channel();
-            let msg = QueuedMessage {
+            let cmd = WorkerCommand::SendMessage {
+                msg_id,
+                msisdn,
                 payload: body_bytes,
                 wal_ack: tx,
             };
 
-            if state.workers[worker_idx].try_enqueue(msg).is_err() {
+            if state.workers[worker_idx].try_enqueue(cmd).is_err() {
                 state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -229,13 +329,13 @@ mod tests {
     use super::*;
     use crate::worker::{spawn_workers, WorkerConfig};
     use hyper::client::conn::http2 as client_http2;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use wal::WalConfig;
 
     #[tokio::test]
     async fn end_to_end_ingest_wal_and_rbm_dispatch() {
         let (rbm_listener, rbm_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let rbm_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rbm_hits = Arc::new(AtomicU64::new(0));
         let rbm_hits_srv = Arc::clone(&rbm_hits);
 
         tokio::spawn(async move {
@@ -278,13 +378,19 @@ mod tests {
                 },
                 rbm_addr,
                 rbm_pool_size: 2,
+                smpp_addr: None,
+                rcs_timeout: Duration::from_secs(30),
             },
             Arc::clone(&metrics),
         )
         .unwrap();
 
         let (eng_listener, eng_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let state = Arc::new(EngineState::new(workers, Arc::clone(&metrics)));
+        let state = Arc::new(EngineState::new(
+            workers,
+            Arc::clone(&metrics),
+            "motor-rcs-rbm-secret".to_string(),
+        ));
         tokio::spawn(async move {
             let _ = serve(eng_listener, state).await;
         });
@@ -338,6 +444,21 @@ mod tests {
             .unwrap();
         assert_eq!(sender.send_request(req2).await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(metrics.duplicate_idempotency.load(Ordering::Relaxed), 1);
+
+        // Invalid HMAC webhook must be rejected with 401 Unauthorized
+        let bad_wh = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/webhooks/rbm")
+            .header("x-goog-signature", "deadbeef")
+            .body(Full::new(Bytes::from_static(
+                br#"{"messageId":"m1","msisdn":"+5511999990001","eventType":"DELIVERED"}"#,
+            )))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(bad_wh).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(metrics.hmac_invalid.load(Ordering::Relaxed), 1);
 
         let _ = std::fs::remove_dir_all(&wal_dir);
     }

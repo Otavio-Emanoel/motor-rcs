@@ -18,6 +18,9 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8081")]
     rbm_addr: SocketAddr,
 
+    #[arg(long)]
+    smpp_addr: Option<SocketAddr>,
+
     #[arg(long, default_value = "./wal-data")]
     wal_dir: PathBuf,
 
@@ -25,11 +28,17 @@ struct Args {
     #[arg(long)]
     workers: Option<usize>,
 
-    #[arg(long, default_value_t = 16384)]
+    #[arg(long, default_value_t = 32768)]
     ring_capacity: usize,
 
     #[arg(long, default_value_t = 8)]
     rbm_pool_size: usize,
+
+    #[arg(long, default_value_t = 30000)]
+    rcs_timeout_ms: u64,
+
+    #[arg(long, default_value = "motor-rcs-rbm-secret")]
+    hmac_secret: String,
 
     #[arg(long, default_value_t = true)]
     wal_sync: bool,
@@ -64,6 +73,8 @@ async fn main() -> anyhow::Result<()> {
             },
             rbm_addr: args.rbm_addr,
             rbm_pool_size: args.rbm_pool_size,
+            smpp_addr: args.smpp_addr,
+            rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
         },
         Arc::clone(&metrics),
     )?;
@@ -72,11 +83,12 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         addr = %local,
         rbm_addr = %args.rbm_addr,
+        smpp_addr = ?args.smpp_addr,
         workers = num_workers,
         wal_dir = %args.wal_dir.display(),
         "engine-core HTTP/2 server listening"
     );
 
-    let state = Arc::new(EngineState::new(workers, metrics));
+    let state = Arc::new(EngineState::new(workers, metrics, args.hmac_secret));
     serve(listener, state).await
 }
