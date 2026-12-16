@@ -1,0 +1,74 @@
+-- ClickHouse OLAP Schema: Fact Table + Incremental Materialized Views (HLL + t-digest)
+
+CREATE DATABASE IF NOT EXISTS motor_rcs;
+
+CREATE TABLE IF NOT EXISTS motor_rcs.message_events
+(
+    message_id  String,
+    campaign_id LowCardinality(String),
+    client_id   LowCardinality(String),
+    msisdn_hash UInt64,
+    channel     LowCardinality(String),
+    status      LowCardinality(String),
+    latency_us  UInt32,
+    timestamp   DateTime64(3, 'UTC')
+)
+ENGINE = ReplacingMergeTree()
+PARTITION BY toYYYYMMDD(timestamp)
+ORDER BY (campaign_id, timestamp, message_id)
+SETTINGS index_granularity = 8192;
+
+-- 1) SummingMergeTree for instant counts by (campaign_id, minute, channel, status)
+CREATE TABLE IF NOT EXISTS motor_rcs.campaign_minute_counts
+(
+    campaign_id LowCardinality(String),
+    minute      DateTime('UTC'),
+    channel     LowCardinality(String),
+    status      LowCardinality(String),
+    event_count UInt64
+)
+ENGINE = SummingMergeTree()
+PARTITION BY toYYYYMMDD(minute)
+ORDER BY (campaign_id, minute, channel, status);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_campaign_minute_counts
+TO motor_rcs.campaign_minute_counts
+AS
+SELECT
+    campaign_id,
+    toStartOfMinute(timestamp) AS minute,
+    channel,
+    status,
+    toUInt64(1) AS event_count
+FROM motor_rcs.message_events;
+
+-- 2) AggregatingMergeTree with HyperLogLog (uniq) and t-digest (quantilesTDigestWeighted)
+CREATE TABLE IF NOT EXISTS motor_rcs.campaign_minute_stats
+(
+    campaign_id     LowCardinality(String),
+    minute          DateTime('UTC'),
+    channel         LowCardinality(String),
+    status          LowCardinality(String),
+    unique_msisdns  AggregateFunction(uniq, UInt64),
+    latency_tdigest AggregateFunction(quantilesTDigestWeighted(0.5, 0.95, 0.99, 0.999), UInt32, UInt64)
+)
+ENGINE = AggregatingMergeTree()
+PARTITION BY toYYYYMMDD(minute)
+ORDER BY (campaign_id, minute, channel, status);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_campaign_minute_stats
+TO motor_rcs.campaign_minute_stats
+AS
+SELECT
+    campaign_id,
+    toStartOfMinute(timestamp) AS minute,
+    channel,
+    status,
+    uniqState(msisdn_hash) AS unique_msisdns,
+    quantilesTDigestWeightedState(0.5, 0.95, 0.99, 0.999)(latency_us, toUInt64(1)) AS latency_tdigest
+FROM motor_rcs.message_events
+GROUP BY
+    campaign_id,
+    minute,
+    channel,
+    status;
