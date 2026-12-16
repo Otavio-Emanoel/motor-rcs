@@ -1,0 +1,11 @@
+[package]
+name = "smpp-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+bytes = { workspace = true }
+anyhow = { workspace = true }
