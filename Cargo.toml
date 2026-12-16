@@ -36,6 +36,8 @@ hmac = "0.12"
 sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }
 dashmap = "6"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
 
 [profile.release]
 opt-level = 3

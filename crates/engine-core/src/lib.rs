@@ -1,5 +1,6 @@
 //! `engine-core`: High-throughput Shared-Nothing RCS/SMS messaging engine.
 
+pub mod demo;
 pub mod dlq;
 pub mod fsm;
 pub mod idempotency;
@@ -15,19 +16,26 @@ use std::cell::RefCell;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::SinkExt;
+use hdrhistogram::Histogram;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::WebSocketStream;
 
+use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
 use crate::fsm::verify_hmac_sha512;
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::oltp::OltpCache;
@@ -50,12 +58,18 @@ thread_local! {
     static LOCAL_LIMITER: RefCell<Option<ThreadLocalRateLimiter>> = const { RefCell::new(None) };
 }
 
-/// Shared state for the HTTP/2 ingestion and webhook edge server.
+/// Shared state for the HTTP/2 + HTTP/1.1 + WebSocket edge server.
 pub struct EngineState {
     pub workers: Vec<WorkerHandle>,
     pub metrics: Arc<EngineMetrics>,
     pub idempotency: Arc<RotatingIdempotencyFilter>,
     pub oltp: Arc<OltpCache>,
+    pub demo_bus: DemoEventBus,
+    pub latency_hist: Mutex<Histogram<u64>>,
+    pub rbm_addr: SocketAddr,
+    pub clickhouse_addr: Option<String>,
+    pub clickhouse_user: String,
+    pub clickhouse_password: String,
     pub rate_limit_burst: f64,
     pub rate_limit_tps: f64,
     pub hmac_secret: Vec<u8>,
@@ -69,16 +83,33 @@ impl EngineState {
         metrics: Arc<EngineMetrics>,
         hmac_secret: String,
     ) -> Self {
-        Self::with_oltp(workers, metrics, hmac_secret, OltpCache::with_defaults())
+        Self::with_config(
+            workers,
+            metrics,
+            hmac_secret,
+            OltpCache::with_defaults(),
+            DemoEventBus::new(),
+            "127.0.0.1:8081".parse().unwrap(),
+            None,
+            "motor".into(),
+            "motor_password".into(),
+        )
     }
 
-    /// Creates an [`EngineState`] backed by a pre-loaded [`OltpCache`].
-    pub fn with_oltp(
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_config(
         workers: Vec<WorkerHandle>,
         metrics: Arc<EngineMetrics>,
         hmac_secret: String,
         oltp: Arc<OltpCache>,
+        demo_bus: DemoEventBus,
+        rbm_addr: SocketAddr,
+        clickhouse_addr: Option<String>,
+        clickhouse_user: String,
+        clickhouse_password: String,
     ) -> Self {
+        let hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
+            .expect("valid histogram bounds");
         Self {
             workers,
             metrics,
@@ -88,6 +119,12 @@ impl EngineState {
                 Duration::from_secs(300),
             )),
             oltp,
+            demo_bus,
+            latency_hist: Mutex::new(hist),
+            rbm_addr,
+            clickhouse_addr,
+            clickhouse_user,
+            clickhouse_password,
             rate_limit_burst: 500_000.0,
             rate_limit_tps: 500_000.0,
             hmac_secret: hmac_secret.into_bytes(),
@@ -96,16 +133,27 @@ impl EngineState {
     }
 }
 
+fn cors_response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-headers", "*")
+        .body(Full::new(body))
+        .unwrap()
+}
+
 fn static_response(
     status: StatusCode,
     content_type: &'static str,
     body: &'static [u8],
 ) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .body(Full::new(Bytes::from_static(body)))
-        .unwrap()
+    cors_response(status, content_type, Bytes::from_static(body))
 }
 
 fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
@@ -125,15 +173,112 @@ fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
     std::str::from_utf8(data.get(start..i)?).ok()
 }
 
+async fn run_ws_session(ws_stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, state: Arc<EngineState>) {
+    let mut ws = ws_stream;
+    let mut rx = state.demo_bus.subscribe();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut prev_accepted = state.metrics.accepted.load(Ordering::Relaxed);
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let accepted = state.metrics.accepted.load(Ordering::Relaxed);
+                let tps = accepted.saturating_sub(prev_accepted);
+                prev_accepted = accepted;
+
+                let fallback = state.metrics.fallback_sms.load(Ordering::Relaxed);
+                let fallback_pct = if accepted > 0 {
+                    (fallback as f64 / accepted as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let dlq_size = state.metrics.dlq_enqueued.load(Ordering::Relaxed);
+                let rss_mb = read_rss_mb();
+
+                let (p50, p95, p99, p999) = {
+                    let h = state.latency_hist.lock().unwrap();
+                    (
+                        h.value_at_quantile(0.50) as f64 / 1000.0,
+                        h.value_at_quantile(0.95) as f64 / 1000.0,
+                        h.value_at_quantile(0.99) as f64 / 1000.0,
+                        h.value_at_quantile(0.999) as f64 / 1000.0,
+                    )
+                };
+
+                let payload = format!(
+                    r#"{{"type":"metrics","tps":{tps},"fallback_pct":{fallback_pct:.2},"dlq_size":{dlq_size},"rss_mb":{rss_mb:.2},"p50_ms":{p50:.3},"p95_ms":{p95:.3},"p99_ms":{p99:.3},"p999_ms":{p999:.3},"accepted":{accepted},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{fallback},"delivered_sms":{}}}"#,
+                    state.metrics.delivered_rcs.load(Ordering::Relaxed),
+                    state.metrics.read_rcs.load(Ordering::Relaxed),
+                    state.metrics.delivered_sms.load(Ordering::Relaxed),
+                );
+                if ws.send(WsMessage::Text(payload.into())).await.is_err() {
+                    break;
+                }
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(msg) => {
+                        if ws.send(WsMessage::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 async fn handle_http(
     req: Request<Incoming>,
     state: Arc<EngineState>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.method() == Method::OPTIONS {
+        return Ok(cors_response(StatusCode::NO_CONTENT, "text/plain", Bytes::new()));
+    }
+
     match (req.method(), req.uri().path()) {
+        (&Method::GET, "/ws") => {
+            let ws_key = req
+                .headers()
+                .get("sec-websocket-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if ws_key.is_empty() {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"missing sec-websocket-key",
+                ));
+            }
+            let accept_val = derive_accept_key(ws_key.as_bytes());
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                    let ws = WebSocketStream::from_raw_socket(
+                        TokioIo::new(upgraded),
+                        Role::Server,
+                        None,
+                    )
+                    .await;
+                    run_ws_session(ws, st).await;
+                }
+            });
+
+            Ok(Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-accept", accept_val)
+                .body(Full::new(Bytes::new()))
+                .unwrap())
+        }
         (&Method::GET, "/health") => Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY)),
         (&Method::GET, "/metrics") => {
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
@@ -151,12 +296,136 @@ async fn handle_http(
                 state.metrics.wal_errors.load(Ordering::Relaxed),
                 state.metrics.duplicate_idempotency.load(Ordering::Relaxed),
                 state.metrics.rate_limited.load(Ordering::Relaxed),
+                read_rss_mb(),
             );
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(body)))
-                .unwrap())
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(body),
+            ))
+        }
+        (&Method::GET, "/v1/analytics/history") => {
+            let json = match state.clickhouse_addr.clone() {
+                Some(addr) => {
+                    let user = state.clickhouse_user.clone();
+                    let pass = state.clickhouse_password.clone();
+                    tokio::task::spawn_blocking(move || query_clickhouse_history(&addr, &user, &pass))
+                        .await
+                        .unwrap_or_else(|_| r#"{"counts":[],"stats":[]}"#.to_string())
+                }
+                None => r#"{"counts":[],"stats":[]}"#.to_string(),
+            };
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(json),
+            ))
+        }
+        (&Method::POST, "/v1/demo/send") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                }
+            };
+            let Some(msisdn_bytes) = extract_msisdn(&body_bytes) else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            };
+            let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+            let msg_id = format!("demo-{seq}");
+
+            let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
+            let (tx, rx) = oneshot::channel();
+            let cmd = WorkerCommand::SendMessage {
+                msg_id: msg_id.clone(),
+                msisdn: msisdn.clone(),
+                payload: body_bytes,
+                wal_ack: tx,
+            };
+
+            if state.workers[worker_idx].try_enqueue(cmd).is_err() {
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    OVERLOADED_BODY,
+                ));
+            }
+            match rx.await {
+                Ok(Ok(())) => Ok(cors_response(
+                    StatusCode::ACCEPTED,
+                    "application/json",
+                    Bytes::from(format!(
+                        r#"{{"status":"ACCEPTED","messageId":"{msg_id}","msisdn":"{msisdn}"}}"#
+                    )),
+                )),
+                _ => Ok(static_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    WAL_ERR_BODY,
+                )),
+            }
+        }
+        (&Method::POST, "/v1/demo/read") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => Bytes::new(),
+            };
+            let Some(msisdn_bytes) = extract_msisdn(&body_bytes) else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            };
+            let msg_id = extract_json_str(&body_bytes, b"\"messageId\"")
+                .unwrap_or("unknown")
+                .to_string();
+            let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
+            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook {
+                msg_id,
+                event: RbmWebhookEvent::Read,
+            });
+            Ok(static_response(
+                StatusCode::OK,
+                "application/json",
+                WEBHOOK_OK_BODY,
+            ))
+        }
+        (&Method::POST, "/v1/demo/cellular-b") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => Bytes::new(),
+            };
+            let body_str = String::from_utf8_lossy(&body_bytes);
+            let online = body_str.contains("true");
+            let cap = if online { "RcsActive" } else { "OfflineTimeout" };
+            let rbm_addr = state.rbm_addr;
+            let res = tokio::task::spawn_blocking(move || {
+                set_rbm_number_capability(rbm_addr, "+5511999990002", cap)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(resp_body)) => Ok(cors_response(
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from(resp_body),
+                )),
+                _ => Ok(static_response(
+                    StatusCode::BAD_GATEWAY,
+                    "application/json",
+                    br#"{"error":"rbm_mock_unreachable"}"#,
+                )),
+            }
         }
         (&Method::POST, "/v1/webhooks/rbm") => {
             let sig = req
@@ -210,6 +479,7 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/messages") => {
+            let t0 = Instant::now();
             if let Some(idem_key) = req.headers().get("idempotency-key") {
                 if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
                     state
@@ -303,11 +573,17 @@ async fn handle_http(
             }
 
             match rx.await {
-                Ok(Ok(())) => Ok(static_response(
-                    StatusCode::ACCEPTED,
-                    "application/json",
-                    ACCEPTED_BODY,
-                )),
+                Ok(Ok(())) => {
+                    let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
+                    if let Ok(mut h) = state.latency_hist.try_lock() {
+                        let _ = h.record(us);
+                    }
+                    Ok(static_response(
+                        StatusCode::ACCEPTED,
+                        "application/json",
+                        ACCEPTED_BODY,
+                    ))
+                }
                 _ => Ok(static_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "application/json",
@@ -323,7 +599,7 @@ async fn handle_http(
     }
 }
 
-/// Runs the HTTP/2 ingestion server on an already-bound [`TcpListener`].
+/// Runs the HTTP/2 + HTTP/1.1 + WebSocket server on an already-bound [`TcpListener`].
 pub async fn serve(listener: TcpListener, state: Arc<EngineState>) -> anyhow::Result<()> {
     loop {
         let (stream, _peer) = listener.accept().await?;
@@ -332,15 +608,19 @@ pub async fn serve(listener: TcpListener, state: Arc<EngineState>) -> anyhow::Re
         let state = Arc::clone(&state);
 
         tokio::spawn(async move {
-            let mut builder = http2::Builder::new(TokioExecutor::new());
+            let mut builder = auto::Builder::new(TokioExecutor::new());
             builder
+                .http2()
                 .max_concurrent_streams(4096)
                 .initial_stream_window_size(1024 * 1024)
                 .initial_connection_window_size(8 * 1024 * 1024);
 
             let svc = service_fn(move |req| handle_http(req, Arc::clone(&state)));
-            if let Err(err) = builder.serve_connection(io, svc).await {
-                tracing::debug!(error = %err, "engine HTTP/2 connection closed");
+            if let Err(err) = builder
+                .serve_connection_with_upgrades(io, svc)
+                .await
+            {
+                tracing::debug!(error = %err, "engine HTTP connection closed");
             }
         });
     }
@@ -381,7 +661,7 @@ mod tests {
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                         }
                     });
-                    let _ = http2::Builder::new(TokioExecutor::new())
+                    let _ = auto::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
@@ -410,6 +690,7 @@ mod tests {
                 smpp_addr: None,
                 rcs_timeout: Duration::from_secs(30),
                 telemetry: None,
+                demo_bus: None,
             },
             Arc::clone(&metrics),
         )
@@ -450,7 +731,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(rbm_hits.load(Ordering::Relaxed), 1);
 
-        // Duplicate Idempotency-Key must be rejected with 409 Conflict
         let idem = uuid::Uuid::now_v7().to_string();
         let req1 = Request::builder()
             .method(Method::POST)
@@ -475,7 +755,6 @@ mod tests {
         assert_eq!(sender.send_request(req2).await.unwrap().status(), StatusCode::CONFLICT);
         assert_eq!(metrics.duplicate_idempotency.load(Ordering::Relaxed), 1);
 
-        // Invalid HMAC webhook must be rejected with 401 Unauthorized
         let bad_wh = Request::builder()
             .method(Method::POST)
             .uri("/v1/webhooks/rbm")

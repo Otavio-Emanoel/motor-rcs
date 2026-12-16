@@ -1,9 +1,10 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use engine_core::demo::DemoEventBus;
 use engine_core::oltp::OltpCache;
 use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
@@ -18,10 +19,10 @@ struct Args {
     bind: SocketAddr,
 
     #[arg(long, default_value = "127.0.0.1:8081")]
-    rbm_addr: SocketAddr,
+    rbm_addr: String,
 
     #[arg(long)]
-    smpp_addr: Option<SocketAddr>,
+    smpp_addr: Option<String>,
 
     #[arg(long, default_value = "./wal-data")]
     wal_dir: PathBuf,
@@ -84,6 +85,22 @@ async fn main() -> anyhow::Result<()> {
         TelemetryCollector::noop()
     };
 
+    let rbm_addr: SocketAddr = args
+        .rbm_addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("failed to resolve rbm_addr: {}", args.rbm_addr))?;
+    let smpp_addr: Option<SocketAddr> = match args.smpp_addr {
+        Some(ref s) => Some(
+            s.to_socket_addrs()?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("failed to resolve smpp_addr: {s}"))?,
+        ),
+        None => None,
+    };
+
+    let demo_bus = DemoEventBus::new();
+
     let metrics = Arc::new(EngineMetrics::default());
     let workers = spawn_workers(
         num_workers,
@@ -96,11 +113,12 @@ async fn main() -> anyhow::Result<()> {
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: args.wal_sync,
             },
-            rbm_addr: args.rbm_addr,
+            rbm_addr,
             rbm_pool_size: args.rbm_pool_size,
-            smpp_addr: args.smpp_addr,
+            smpp_addr,
             rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
             telemetry: Some(telemetry),
+            demo_bus: Some(demo_bus.clone()),
         },
         Arc::clone(&metrics),
     )?;
@@ -129,11 +147,16 @@ async fn main() -> anyhow::Result<()> {
         OltpCache::with_defaults()
     };
 
-    let state = Arc::new(EngineState::with_oltp(
+    let state = Arc::new(EngineState::with_config(
         workers,
         metrics,
         args.hmac_secret,
         oltp,
+        demo_bus,
+        rbm_addr,
+        args.clickhouse_addr,
+        args.clickhouse_user,
+        args.clickhouse_password,
     ));
     serve(listener, state).await
 }

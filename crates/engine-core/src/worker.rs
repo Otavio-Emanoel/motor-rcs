@@ -19,6 +19,7 @@ use tokio::sync::{oneshot, Notify};
 use wal::{WalConfig, WalWriter};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::demo::DemoEventBus;
 use crate::dlq::DeadLetterQueue;
 use crate::fsm::{rcs_payload_to_sms_text, MessageEntry, MessageState, WebhookOutcome};
 use crate::rbm_pool::{RbmClientPool, RbmOutcome};
@@ -59,6 +60,7 @@ pub struct EngineMetrics {
     pub late_rcs_discarded: AtomicU64,
     pub hmac_invalid: AtomicU64,
     pub dlq_enqueued: AtomicU64,
+    pub dlq_pending: AtomicU64,
     pub failed: AtomicU64,
     pub duplicate_deliveries: AtomicU64,
     pub rbm_errors: AtomicU64,
@@ -112,6 +114,7 @@ pub struct WorkerConfig {
     pub smpp_addr: Option<SocketAddr>,
     pub rcs_timeout: Duration,
     pub telemetry: Option<Arc<TelemetryCollector>>,
+    pub demo_bus: Option<DemoEventBus>,
 }
 
 /// Spawns `num_workers` OS threads pinned to available CPU cores.
@@ -185,6 +188,7 @@ struct WorkerLocalState {
     metrics: Arc<EngineMetrics>,
     smpp: Option<Arc<SmppClient>>,
     telemetry: Arc<TelemetryCollector>,
+    demo_bus: DemoEventBus,
     rcs_timeout: Duration,
 }
 
@@ -201,6 +205,8 @@ impl WorkerLocalState {
             latency_us: 150,
             timestamp_ms: TelemetryEvent::now_ms(),
         });
+        self.demo_bus
+            .emit_if_demo(msg_id, msisdn, channel, status, None);
     }
 
     fn trigger_fallback(&mut self, msg_id: &str) {
@@ -236,6 +242,8 @@ impl WorkerLocalState {
             latency_us: 200,
             timestamp_ms: TelemetryEvent::now_ms(),
         });
+        self.demo_bus
+            .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "FALLBACK_SMS", Some(&sms_text));
 
         if let Some(smpp) = self.smpp.as_ref().map(Arc::clone) {
             if entry.mark_sent_sms() {
@@ -250,6 +258,8 @@ impl WorkerLocalState {
                     latency_us: 250,
                     timestamp_ms: TelemetryEvent::now_ms(),
                 });
+                self.demo_bus
+                    .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
                 tokio::task::spawn_local(async move {
                     match smpp.submit_sm("MotorRCS", &msisdn, sms_text.as_bytes()).await {
                         Ok(_resp) => {}
@@ -263,6 +273,8 @@ impl WorkerLocalState {
             // No SMPP server configured: still mark SentSms for FSM completeness
             let _ = entry.mark_sent_sms();
             metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
+            self.demo_bus
+                .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
         }
     }
 }
@@ -291,17 +303,19 @@ async fn run_worker_loop(
         .telemetry
         .clone()
         .unwrap_or_else(TelemetryCollector::noop);
+    let demo_bus = config.demo_bus.clone().unwrap_or_default();
 
     let smpp = if let Some(smpp_addr) = config.smpp_addr {
         match SmppClient::connect(smpp_addr, &format!("motor-{worker_id}"), "secret", 256).await {
             Ok((client, mut dlr_rx)) => {
                 let m = Arc::clone(&metrics);
                 let tel = Arc::clone(&telemetry);
+                let bus = demo_bus.clone();
                 tokio::task::spawn_local(async move {
                     while let Some(dlr) = dlr_rx.recv().await {
                         m.delivered_sms.fetch_add(1, Ordering::Relaxed);
                         tel.emit(TelemetryEvent {
-                            message_id: dlr.source,
+                            message_id: dlr.source.clone(),
                             campaign_id: "camp-default",
                             client_id: "default",
                             msisdn_hash: xxh3_64(dlr.destination.as_bytes()),
@@ -310,6 +324,14 @@ async fn run_worker_loop(
                             latency_us: 1000,
                             timestamp_ms: TelemetryEvent::now_ms(),
                         });
+                        // In smpp-mock, deliver_sm swaps source/destination so dlr.source is the phone MSISDN
+                        bus.emit_if_demo(
+                            "demo-dlr",
+                            &dlr.source,
+                            "SMS",
+                            "DELIVERED_SMS",
+                            Some(&dlr.text),
+                        );
                     }
                 });
                 Some(Arc::new(client))
@@ -330,6 +352,7 @@ async fn run_worker_loop(
         metrics: Arc::clone(&metrics),
         smpp,
         telemetry,
+        demo_bus,
         rcs_timeout: config.rcs_timeout,
     }));
 

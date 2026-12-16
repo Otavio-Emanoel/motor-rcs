@@ -13,10 +13,10 @@ use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http2::{self as client_http2, SendRequest};
-use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use sha2::Sha512;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -236,6 +236,35 @@ async fn handle_request(
                 .body(Full::new(Bytes::from(body)))
                 .unwrap())
         }
+        (&Method::POST, "/admin/numbers") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => Bytes::new(),
+            };
+            let msisdn = extract_json_str(&body_bytes, b"\"msisdn\"")
+                .unwrap_or("")
+                .to_string();
+            let cap_str = extract_json_str(&body_bytes, b"\"capability\"").unwrap_or("RcsActive");
+            let cap = match cap_str {
+                "OfflineTimeout" => NumberCapability::OfflineTimeout,
+                "NoRcs" => NumberCapability::NoRcs,
+                _ => NumberCapability::RcsActive,
+            };
+            if msisdn.is_empty() {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"error":"missing_msisdn"}"#)))
+                    .unwrap());
+            }
+            state.set_number(msisdn.clone(), cap);
+            let resp_body = format!(r#"{{"msisdn":"{msisdn}","capability":"{cap_str}"}}"#);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(resp_body)))
+                .unwrap())
+        }
         (&Method::POST, _) => {
             let header_msg_id = req
                 .headers()
@@ -357,15 +386,16 @@ pub async fn serve(listener: TcpListener, state: Arc<MockState>) -> anyhow::Resu
         let state = Arc::clone(&state);
 
         tokio::spawn(async move {
-            let mut builder = http2::Builder::new(TokioExecutor::new());
+            let mut builder = auto::Builder::new(TokioExecutor::new());
             builder
+                .http2()
                 .max_concurrent_streams(4096)
                 .initial_stream_window_size(1024 * 1024)
                 .initial_connection_window_size(8 * 1024 * 1024);
 
             let svc = service_fn(move |req| handle_request(req, Arc::clone(&state)));
             if let Err(err) = builder.serve_connection(io, svc).await {
-                tracing::debug!(error = %err, "HTTP/2 connection closed");
+                tracing::debug!(error = %err, "HTTP connection closed");
             }
         });
     }
@@ -381,6 +411,7 @@ pub async fn bind_listener(addr: SocketAddr) -> anyhow::Result<(TcpListener, Soc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::server::conn::http2;
 
     #[tokio::test]
     async fn responds_202_and_emits_signed_webhook() {
