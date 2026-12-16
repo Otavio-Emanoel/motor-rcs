@@ -1,1 +1,64 @@
 @import "tailwindcss";
+
+:root {
+  --riso-paper: #f5f1e6;
+  --riso-paper-alt: #ede7d6;
+  --riso-ink: #1a1917;
+  --riso-blue: #0052cc;
+  --riso-orange: #ff4d2e;
+  --riso-green: #008a5c;
+  --riso-yellow: #ffd12a;
+}
+
+body {
+  background-color: var(--riso-paper);
+  color: var(--riso-ink);
+  background-image: radial-gradient(rgba(26, 25, 23, 0.08) 1px, transparent 1px);
+  background-size: 14px 14px;
+}
+
+.riso-card {
+  background-color: #faf7ef;
+  border: 2px solid var(--riso-ink);
+  box-shadow: 4px 4px 0 var(--riso-ink);
+}
+
+.riso-card-blue {
+  background-color: #faf7ef;
+  border: 2px solid var(--riso-ink);
+  box-shadow: 5px 5px 0 var(--riso-blue);
+}
+
+.riso-card-orange {
+  background-color: #faf7ef;
+  border: 2px solid var(--riso-ink);
+  box-shadow: 5px 5px 0 var(--riso-orange);
+}
+
+.riso-btn {
+  border: 2px solid var(--riso-ink);
+  box-shadow: 3px 3px 0 var(--riso-ink);
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+
+.riso-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 var(--riso-ink);
+}
+
+.riso-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0 var(--riso-ink);
+}
+
+.riso-halftone-blue {
+  background-color: #e6eefc;
+  background-image: radial-gradient(rgba(0, 82, 204, 0.22) 1.5px, transparent 1.5px);
+  background-size: 8px 8px;
+}
+
+.riso-halftone-orange {
+  background-color: #ffe8e3;
+  background-image: radial-gradient(rgba(255, 77, 46, 0.25) 1.5px, transparent 1.5px);
+  background-size: 8px 8px;
+}

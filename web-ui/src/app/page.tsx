@@ -107,9 +107,9 @@ export default function HomePage() {
           } else if (data.type === "event") {
             const ev = data as PhoneEvent;
             if (ev.msisdn === "+5511999990001") {
-              setPhoneAEvents((prev) => [ev, ...prev].slice(0, 12));
+              setPhoneAEvents((prev) => [ev, ...prev].slice(0, 8));
             } else if (ev.msisdn === "+5511999990002") {
-              setPhoneBEvents((prev) => [ev, ...prev].slice(0, 12));
+              setPhoneBEvents((prev) => [ev, ...prev].slice(0, 8));
               if (ev.status === "FALLBACK_SMS" || ev.status === "DELIVERED_SMS") {
                 if (countdownTimerRef.current) {
                   clearInterval(countdownTimerRef.current);
@@ -215,261 +215,297 @@ export default function HomePage() {
   );
 
   return (
-    <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
-      {/* Header */}
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">
-            Motor de Mensageria RCS &amp; SMS
-          </h1>
-          <p className="text-sm text-slate-400">
-            Rust Thread-per-Core • Ring Buffer Lock-Free • WAL LZ4 • Timing Wheel O(1) • ClickHouse OLAP
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <span
-            className={`inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium ${
-              wsConnected
-                ? "bg-emerald-950 text-emerald-300 border border-emerald-700"
-                : "bg-rose-950 text-rose-300 border border-rose-700"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                wsConnected ? "bg-emerald-400 animate-pulse" : "bg-rose-400"
-              }`}
-            />
-            {wsConnected ? "WebSocket Ao Vivo" : "Reconectando..."}
-          </span>
-          <button
-            onClick={sendBothTest}
-            disabled={sending}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow hover:bg-indigo-500 disabled:opacity-50 cursor-pointer"
-          >
-            {sending ? "Disparando..." : "Disparar Rich Card (A + B)"}
-          </button>
+    <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+      {/* Masthead Editorial Risograph */}
+      <header className="riso-card mb-8 p-6 relative">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="mb-2 flex items-center gap-2 font-mono text-xs uppercase tracking-widest">
+              <span className="bg-[#1A1917] px-2 py-0.5 text-[#F5F1E6]">EDIÇÃO // FASE 04</span>
+              <span className="border border-[#1A1917] bg-[#FFD12A] px-2 py-0.5 font-bold">
+                RUST THREAD-PER-CORE
+              </span>
+            </div>
+            <h1 className="text-3xl font-black uppercase tracking-tight sm:text-4xl">
+              MOTOR RCS <span className="text-[#0052CC] mix-blend-multiply">&amp;</span>{" "}
+              <span className="text-[#FF4D2E] mix-blend-multiply">SMS FALLBACK</span>
+            </h1>
+            <p className="mt-1 font-mono text-xs text-stone-600">
+              WAL LZ4 • TIMING WHEEL O(1) • SMPP 3.4 • POSTGRES 16 • CLICKHOUSE OLAP
+            </p>
+          </div>
+
+          <div className="flex flex-col items-end gap-3">
+            <div className="flex items-center gap-2 border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-1 font-mono text-xs font-bold">
+              <span
+                className={`h-2.5 w-2.5 rounded-full border border-[#1A1917] ${
+                  wsConnected ? "bg-[#008A5C]" : "bg-[#FF4D2E]"
+                }`}
+              />
+              {wsConnected ? "WS CONECTADO" : "RECONECTANDO..."}
+            </div>
+            <button
+              onClick={sendBothTest}
+              disabled={sending}
+              className="riso-btn bg-[#0052CC] px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white disabled:opacity-50 cursor-pointer"
+            >
+              {sending ? "ENVIANDO..." : "▶ DISPARAR TESTE (A + B)"}
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* Live Metrics Cards */}
-      <section className="mb-6 grid grid-cols-2 gap-4 md:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <p className="text-xs uppercase tracking-wider text-slate-400">Vazao Instantanea</p>
-          <p className="mt-1 text-2xl font-bold text-emerald-400">{metrics.tps.toLocaleString()} TPS</p>
-          <p className="mt-1 text-xs text-slate-500">Total aceito: {metrics.accepted.toLocaleString()}</p>
+      {/* Section 01: Live Telemetry */}
+      <section className="mb-8">
+        <div className="mb-3 flex items-center justify-between font-mono text-xs font-bold uppercase tracking-widest">
+          <span>01 // TELEMETRIA EM TEMPO REAL</span>
+          <span className="text-stone-600">STREAMING 1.0s</span>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <p className="text-xs uppercase tracking-wider text-slate-400">Fallback SMS</p>
-          <p className="mt-1 text-2xl font-bold text-amber-400">{metrics.fallback_pct.toFixed(2)}%</p>
-          <p className="mt-1 text-xs text-slate-500">
-            SMS entregues: {metrics.delivered_sms.toLocaleString()}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <p className="text-xs uppercase tracking-wider text-slate-400">Inventario DLQ</p>
-          <p className="mt-1 text-2xl font-bold text-sky-400">{metrics.dlq_size}</p>
-          <p className="mt-1 text-xs text-slate-500">
-            RCS lidos: {metrics.read_rcs.toLocaleString()}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
-          <p className="text-xs uppercase tracking-wider text-slate-400">Memoria RSS (Core)</p>
-          <p className="mt-1 text-2xl font-bold text-purple-400">{metrics.rss_mb.toFixed(1)} MB</p>
-          <p className="mt-1 text-xs text-slate-500">Limite container: 300 MB</p>
+        <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <div className="riso-card p-4">
+            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">Vazão</p>
+            <p className="mt-1 font-mono text-3xl font-black text-[#008A5C]">
+              {metrics.tps.toLocaleString()}
+            </p>
+            <p className="mt-1 font-mono text-[11px] text-stone-600">
+              TPS • Total: {metrics.accepted.toLocaleString()}
+            </p>
+          </div>
+          <div className="riso-card p-4">
+            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">Fallback SMS</p>
+            <p className="mt-1 font-mono text-3xl font-black text-[#FF4D2E]">
+              {metrics.fallback_pct.toFixed(1)}%
+            </p>
+            <p className="mt-1 font-mono text-[11px] text-stone-600">
+              SMS entregues: {metrics.delivered_sms.toLocaleString()}
+            </p>
+          </div>
+          <div className="riso-card p-4">
+            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">Fila DLQ</p>
+            <p className="mt-1 font-mono text-3xl font-black text-[#0052CC]">
+              {metrics.dlq_size}
+            </p>
+            <p className="mt-1 font-mono text-[11px] text-stone-600">
+              RCS lidos: {metrics.read_rcs.toLocaleString()}
+            </p>
+          </div>
+          <div className="riso-card p-4">
+            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">Memória RSS</p>
+            <p className="mt-1 font-mono text-3xl font-black text-[#1A1917]">
+              {metrics.rss_mb.toFixed(1)}
+              <span className="ml-1 text-base font-bold">MB</span>
+            </p>
+            <p className="mt-1 font-mono text-[11px] text-stone-600">Teto container: 300 MB</p>
+          </div>
         </div>
       </section>
 
-      {/* Virtual Phones Side by Side */}
-      <section className="mb-6 grid gap-6 lg:grid-cols-2">
-        {/* Celular A (RCS / 5G) */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <div>
-              <h2 className="text-lg font-semibold text-white">Celular A (RCS / 5G)</h2>
-              <p className="text-xs text-slate-400">MSISDN: +5511999990001 • Canal RCS Ativo</p>
-            </div>
-            <button
-              onClick={() => sendRichCard("+5511999990001")}
-              className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
-            >
-              Enviar para A
-            </button>
-          </div>
+      {/* Section 02: Virtual Devices */}
+      <section className="mb-8">
+        <div className="mb-3 flex items-center justify-between font-mono text-xs font-bold uppercase tracking-widest">
+          <span>02 // SIMULADOR DE DISPOSITIVOS</span>
+          <span className="text-stone-600">CELULAR A (RCS) VS CELULAR B (FALLBACK SMS)</span>
+        </div>
 
-          <div className="mx-auto max-w-sm rounded-3xl border-4 border-slate-700 bg-slate-950 p-4 shadow-xl">
-            <div className="mb-3 flex items-center justify-between text-[11px] text-slate-400">
-              <span>5G • RCS Verificado</span>
-              <span className="rounded bg-emerald-950 px-2 py-0.5 text-emerald-300">
-                {latestPhoneA?.status ?? "AGUARDANDO"}
-              </span>
+        <div className="grid gap-6 lg:grid-cols-2">
+          {/* Celular A */}
+          <div className="riso-card-blue p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#1A1917] pb-3">
+              <div>
+                <span className="inline-block bg-[#0052CC] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+                  CANAL PRIMÁRIO • 5G RCS
+                </span>
+                <h2 className="mt-1 text-xl font-black uppercase">Celular A</h2>
+                <p className="font-mono text-xs text-stone-600">+55 11 99999-0001</p>
+              </div>
+              <button
+                onClick={() => sendRichCard("+5511999990001")}
+                className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer"
+              >
+                + Enviar RCS
+              </button>
             </div>
 
-            {latestPhoneA ? (
-              <div className="rounded-2xl border border-indigo-500/40 bg-slate-900 p-4">
-                <div className="mb-2 h-24 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-600 p-3 flex items-end">
-                  <span className="text-sm font-bold text-white">Oferta Relampago RCS</span>
-                </div>
-                <p className="text-xs text-slate-300">
-                  50% OFF exclusivo via canal RCS Business Messaging!
-                </p>
-                <div className="mt-3 flex gap-2">
+            <div className="riso-halftone-blue border-2 border-[#1A1917] p-4">
+              <div className="mb-3 flex items-center justify-between font-mono text-[11px] font-bold">
+                <span>STATUS ATUAL</span>
+                <span className="border border-[#1A1917] bg-[#FAF7EF] px-2 py-0.5 text-[#0052CC]">
+                  {latestPhoneA?.status ?? "AGUARDANDO"}
+                </span>
+              </div>
+
+              {latestPhoneA ? (
+                <div className="border-2 border-[#1A1917] bg-[#FAF7EF] p-4 shadow-[3px_3px_0_#1A1917]">
+                  <div className="mb-2 border-2 border-[#1A1917] bg-[#0052CC] p-3 text-white">
+                    <p className="font-mono text-[10px] uppercase opacity-80">RICH CARD VERIFICADO</p>
+                    <p className="text-base font-black uppercase">Oferta Relâmpago RCS</p>
+                  </div>
+                  <p className="text-sm font-medium">
+                    50% OFF exclusivo via canal RCS Business Messaging!
+                  </p>
                   <button
                     onClick={() => simulateReadPhoneA(latestPhoneA.message_id)}
-                    className="flex-1 rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white hover:bg-indigo-500 cursor-pointer"
+                    className="riso-btn mt-3 w-full bg-[#008A5C] py-2 font-mono text-xs font-bold uppercase text-white cursor-pointer"
                   >
-                    Resgatar Cupom (Enviar READ)
+                    ✓ Resgatar Cupom (Disparar READ)
                   </button>
+                  <p className="mt-2 font-mono text-[10px] text-stone-600">
+                    MSG_ID: {latestPhoneA.message_id}
+                  </p>
                 </div>
-                <p className="mt-2 text-[10px] text-slate-500">
-                  ID: {latestPhoneA.message_id}
-                </p>
-              </div>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
-                Clique em &quot;Enviar para A&quot; para receber o Rich Card RCS.
-              </div>
-            )}
-
-            <div className="mt-3 max-h-24 overflow-y-auto space-y-1 text-[11px]">
-              {phoneAEvents.map((ev, idx) => (
-                <div key={`${ev.message_id}-${ev.status}-${idx}`} className="flex justify-between text-slate-400">
-                  <span>{ev.channel} • {ev.status}</span>
-                  <span className="text-slate-600">{ev.message_id}</span>
+              ) : (
+                <div className="border-2 border-dashed border-[#1A1917] bg-[#FAF7EF]/80 p-8 text-center font-mono text-xs text-stone-600">
+                  Clique em &quot;+ Enviar RCS&quot; para receber o Rich Card.
                 </div>
-              ))}
-            </div>
-          </div>
-        </div>
+              )}
 
-        {/* Celular B (SMS / 3G Degradation) */}
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-          <div className="mb-4 flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-lg font-semibold text-white">Celular B (SMS / Fallback)</h2>
-              <p className="text-xs text-slate-400">MSISDN: +5511999990002 • Timing Wheel + SMPP</p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={togglePhoneBData}
-                className={`rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
-                  phoneBOnline
-                    ? "bg-rose-600 text-white hover:bg-rose-500"
-                    : "bg-emerald-600 text-white hover:bg-emerald-500"
-                }`}
-              >
-                {phoneBOnline ? "Desligar Dados Moveis" : "Religar Dados Moveis"}
-              </button>
-              <button
-                onClick={() => sendRichCard("+5511999990002")}
-                className="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
-              >
-                Enviar para B
-              </button>
+              {phoneAEvents.length > 0 && (
+                <div className="mt-3 border-t-2 border-[#1A1917] pt-2 font-mono text-[11px] space-y-1">
+                  {phoneAEvents.slice(0, 4).map((ev, idx) => (
+                    <div key={`${ev.message_id}-${ev.status}-${idx}`} className="flex justify-between">
+                      <span className="font-bold">{ev.status}</span>
+                      <span className="text-stone-600">{ev.message_id}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          <div className="mx-auto max-w-sm rounded-3xl border-4 border-slate-700 bg-slate-950 p-4 shadow-xl">
-            <div className="mb-3 flex items-center justify-between text-[11px] text-slate-400">
-              <span>{phoneBOnline ? "4G • Dados Ativos" : "Sem Dados • Somente SMS"}</span>
-              <span
-                className={`rounded px-2 py-0.5 ${
-                  latestPhoneB?.status.includes("SMS")
-                    ? "bg-amber-950 text-amber-300"
-                    : "bg-slate-800 text-slate-300"
-                }`}
-              >
-                {latestPhoneB?.status ?? "AGUARDANDO"}
-              </span>
-            </div>
-
-            {!phoneBOnline && countdownMs !== null && countdownMs > 0 && (
-              <div className="mb-3 rounded-lg border border-amber-700/50 bg-amber-950/40 p-2 text-center text-xs text-amber-300">
-                Timing Wheel: fallback SMS em {(countdownMs / 1000).toFixed(1)}s...
-              </div>
-            )}
-
-            {latestSmsB ? (
-              <div className="rounded-2xl border border-amber-500/40 bg-slate-900 p-4">
-                <span className="inline-block rounded bg-amber-950 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
-                  SMS FALLBACK (SMPP 3.4)
+          {/* Celular B */}
+          <div className="riso-card-orange p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#1A1917] pb-3">
+              <div>
+                <span className="inline-block bg-[#FF4D2E] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+                  DEGRADAÇÃO • SMPP 3.4
                 </span>
-                <p className="mt-2 text-sm text-slate-100">
-                  {latestSmsB.sms_text || "Oferta Relampago RCS: 50% OFF exclusivo!"}
-                </p>
-                <p className="mt-2 text-[10px] text-slate-500">
-                  Status: {latestSmsB.status} • ID: {latestSmsB.message_id}
-                </p>
+                <h2 className="mt-1 text-xl font-black uppercase">Celular B</h2>
+                <p className="font-mono text-xs text-stone-600">+55 11 99999-0002</p>
               </div>
-            ) : (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
-                Desligue os dados moveis e clique em &quot;Enviar para B&quot; para observar o timeout da Timing Wheel e o fallback SMPP.
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={togglePhoneBData}
+                  className={`riso-btn px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer ${
+                    phoneBOnline
+                      ? "bg-[#FF4D2E] text-white"
+                      : "bg-[#008A5C] text-white"
+                  }`}
+                >
+                  {phoneBOnline ? "Desligar Dados Móveis" : "Religar Dados"}
+                </button>
+                <button
+                  onClick={() => sendRichCard("+5511999990002")}
+                  className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer"
+                >
+                  + Enviar
+                </button>
               </div>
-            )}
+            </div>
 
-            <div className="mt-3 max-h-24 overflow-y-auto space-y-1 text-[11px]">
-              {phoneBEvents.map((ev, idx) => (
-                <div key={`${ev.message_id}-${ev.status}-${idx}`} className="flex justify-between text-slate-400">
-                  <span>{ev.channel} • {ev.status}</span>
-                  <span className="text-slate-600">{ev.message_id}</span>
+            <div className="riso-halftone-orange border-2 border-[#1A1917] p-4">
+              <div className="mb-3 flex items-center justify-between font-mono text-[11px] font-bold">
+                <span>{phoneBOnline ? "REDE: 4G ATIVO" : "REDE: DADOS OFFLINE"}</span>
+                <span className="border border-[#1A1917] bg-[#FAF7EF] px-2 py-0.5 text-[#FF4D2E]">
+                  {latestPhoneB?.status ?? "AGUARDANDO"}
+                </span>
+              </div>
+
+              {!phoneBOnline && countdownMs !== null && countdownMs > 0 && (
+                <div className="mb-3 border-2 border-[#1A1917] bg-[#FFD12A] p-2 text-center font-mono text-xs font-bold">
+                  ⏱ TIMING WHEEL: FALLBACK SMS EM {(countdownMs / 1000).toFixed(1)}s
                 </div>
-              ))}
+              )}
+
+              {latestSmsB ? (
+                <div className="border-2 border-[#1A1917] bg-[#FAF7EF] p-4 shadow-[3px_3px_0_#1A1917]">
+                  <span className="inline-block border border-[#1A1917] bg-[#FF4D2E] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-white">
+                    SMS TEXTO PURO (SMPP)
+                  </span>
+                  <p className="mt-2 font-mono text-sm font-bold">
+                    {latestSmsB.sms_text || "Oferta Relampago RCS: 50% OFF exclusivo!"}
+                  </p>
+                  <p className="mt-2 font-mono text-[10px] text-stone-600">
+                    STATUS: {latestSmsB.status} • ID: {latestSmsB.message_id}
+                  </p>
+                </div>
+              ) : (
+                <div className="border-2 border-dashed border-[#1A1917] bg-[#FAF7EF]/80 p-8 text-center font-mono text-xs text-stone-600">
+                  Desligue os dados móveis e clique em &quot;+ Enviar&quot; para acionar o timeout da Timing Wheel e o fallback SMS.
+                </div>
+              )}
+
+              {phoneBEvents.length > 0 && (
+                <div className="mt-3 border-t-2 border-[#1A1917] pt-2 font-mono text-[11px] space-y-1">
+                  {phoneBEvents.slice(0, 4).map((ev, idx) => (
+                    <div key={`${ev.message_id}-${ev.status}-${idx}`} className="flex justify-between">
+                      <span className="font-bold">{ev.status}</span>
+                      <span className="text-stone-600">{ev.message_id}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
       </section>
 
-      {/* HDR Latency & ClickHouse Historical Analytics */}
+      {/* Section 03: HDR & ClickHouse */}
       <section className="grid gap-6 lg:grid-cols-2">
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-          <h3 className="mb-4 text-base font-semibold text-white">
-            Histograma HDR de Latencia (Ingestao + WAL)
-          </h3>
-          <div className="grid grid-cols-4 gap-3 text-center">
+        <div className="riso-card p-5">
+          <p className="mb-3 font-mono text-xs font-bold uppercase tracking-widest">
+            03 // LATÊNCIA HDR (INGESTÃO + WAL)
+          </p>
+          <div className="grid grid-cols-4 gap-2 text-center">
             {[
               { label: "p50", val: metrics.p50_ms },
               { label: "p95", val: metrics.p95_ms },
               { label: "p99", val: metrics.p99_ms },
               { label: "p99.9", val: metrics.p999_ms },
             ].map((item) => (
-              <div key={item.label} className="rounded-xl border border-slate-800 bg-slate-950 p-3">
-                <p className="text-xs text-slate-400">{item.label}</p>
-                <p className="mt-1 text-lg font-bold text-cyan-400">{item.val.toFixed(2)} ms</p>
+              <div key={item.label} className="border-2 border-[#1A1917] bg-[#EDE7D6] p-3">
+                <p className="font-mono text-[11px] font-bold uppercase text-stone-600">
+                  {item.label}
+                </p>
+                <p className="mt-1 font-mono text-lg font-black">
+                  {item.val.toFixed(2)}
+                  <span className="ml-0.5 text-[11px]">ms</span>
+                </p>
               </div>
             ))}
           </div>
         </div>
 
-        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-base font-semibold text-white">
-              Consulta Historica ClickHouse (Materialized Views)
-            </h3>
+        <div className="riso-card p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <p className="font-mono text-xs font-bold uppercase tracking-widest">
+              04 // CLICKHOUSE OLAP
+            </p>
             <button
               onClick={fetchClickHouseHistory}
               disabled={loadingHistory}
-              className="rounded-md bg-cyan-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-600 disabled:opacity-50 cursor-pointer"
+              className="riso-btn bg-[#1A1917] px-3 py-1.5 font-mono text-xs font-bold uppercase text-[#F5F1E6] disabled:opacity-50 cursor-pointer"
             >
-              {loadingHistory ? "Consultando..." : "Consultar ClickHouse"}
+              {loadingHistory ? "CONSULTANDO..." : "CONSULTAR MVs"}
             </button>
           </div>
 
           {history ? (
-            <div className="space-y-3 text-xs">
-              <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-2">
+            <div className="space-y-3 font-mono text-xs">
+              <div className="max-h-36 overflow-y-auto border-2 border-[#1A1917] bg-[#FAF7EF]">
                 <table className="w-full text-left">
-                  <thead className="text-slate-400">
+                  <thead className="border-b-2 border-[#1A1917] bg-[#EDE7D6]">
                     <tr>
-                      <th className="py-1">Canal</th>
-                      <th className="py-1">Status</th>
-                      <th className="py-1 text-right">Total</th>
+                      <th className="px-2 py-1">CANAL</th>
+                      <th className="px-2 py-1">STATUS</th>
+                      <th className="px-2 py-1 text-right">TOTAL</th>
                     </tr>
                   </thead>
                   <tbody>
                     {history.counts.map((row, idx) => (
-                      <tr key={idx} className="border-t border-slate-900 text-slate-200">
-                        <td className="py-1">{row.channel}</td>
-                        <td className="py-1">{row.status}</td>
-                        <td className="py-1 text-right font-mono">
+                      <tr key={idx} className="border-t border-stone-300">
+                        <td className="px-2 py-1 font-bold">{row.channel}</td>
+                        <td className="px-2 py-1">{row.status}</td>
+                        <td className="px-2 py-1 text-right font-bold">
                           {Number(row.total).toLocaleString()}
                         </td>
                       </tr>
@@ -478,19 +514,23 @@ export default function HomePage() {
                 </table>
               </div>
               {history.stats.length > 0 && (
-                <div className="flex flex-wrap gap-3 text-slate-300">
+                <div className="flex flex-wrap gap-2">
                   {history.stats.map((s, idx) => (
-                    <span key={idx} className="rounded bg-slate-950 px-2 py-1 border border-slate-800">
-                      {s.channel}: {Number(s.unique_recipients).toLocaleString()} unicos (HLL)
+                    <span
+                      key={idx}
+                      className="border border-[#1A1917] bg-[#FFD12A] px-2 py-0.5 text-[11px] font-bold"
+                    >
+                      {s.channel}: {Number(s.unique_recipients).toLocaleString()} únicos (HLL)
                     </span>
                   ))}
                 </div>
               )}
             </div>
           ) : (
-            <p className="text-xs text-slate-500">
-              Clique em &quot;Consultar ClickHouse&quot; para ler as agregacoes em tempo real de{" "}
-              <code>campaign_minute_counts</code> e <code>campaign_minute_stats</code>.
+            <p className="font-mono text-xs text-stone-600">
+              Clique em &quot;CONSULTAR MVs&quot; para ler as agregações pré-computadas de{" "}
+              <span className="font-bold">campaign_minute_counts</span> e{" "}
+              <span className="font-bold">campaign_minute_stats</span>.
             </p>
           )}
         </div>
