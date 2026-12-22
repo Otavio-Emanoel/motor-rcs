@@ -4,11 +4,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use engine_core::billing::BillingTracker;
+use engine_core::callback_dispatcher::ClientCallbackDispatcher;
 use engine_core::demo::DemoEventBus;
+use engine_core::fallback::MultichannelFallbackDispatcher;
+use engine_core::oauth::OAuthTokenManager;
 use engine_core::oltp::OltpCache;
+use engine_core::phone::OptOutRegistry;
 use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
-use engine_core::{bind_listener, serve, EngineState};
+use engine_core::{bind_listener, serve_until, EngineState};
 use tracing_subscriber::EnvFilter;
 use wal::WalConfig;
 
@@ -57,6 +62,47 @@ struct Args {
 
     #[arg(long, default_value = "motor_password")]
     clickhouse_password: String,
+
+    #[arg(long, default_value_t = false)]
+    require_auth: bool,
+
+    #[arg(long, default_value_t = 16_384)]
+    max_inflight: u64,
+
+    #[arg(long, default_value_t = false)]
+    wal_replay: bool,
+
+    #[arg(long)]
+    fallback_whatsapp_url: Option<String>,
+
+    #[arg(long)]
+    fallback_email_url: Option<String>,
+
+    #[arg(long, default_value_t = 8)]
+    callback_workers: usize,
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -68,6 +114,14 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.rcs_timeout_ms <= 5 || args.ring_capacity < 64 || args.max_inflight == 0 {
+        anyhow::bail!(
+            "invalid configuration: require rcs_timeout_ms > 5 (got {}), ring_capacity >= 64 (got {}), max_inflight > 0 (got {})",
+            args.rcs_timeout_ms,
+            args.ring_capacity,
+            args.max_inflight
+        );
+    }
     let detected_cores = core_affinity::get_core_ids()
         .map(|c| c.len())
         .unwrap_or(2)
@@ -100,6 +154,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let demo_bus = DemoEventBus::new();
+    let optouts = Arc::new(OptOutRegistry::new());
+    let billing = Arc::new(BillingTracker::new());
+    let callback_dispatcher = ClientCallbackDispatcher::start(args.callback_workers);
+    let fallback_dispatcher = MultichannelFallbackDispatcher::new(
+        args.fallback_whatsapp_url.clone(),
+        args.fallback_email_url.clone(),
+    );
+    let oauth = Arc::new(OAuthTokenManager::from_env());
 
     let metrics = Arc::new(EngineMetrics::default());
     let workers = spawn_workers(
@@ -119,6 +181,11 @@ async fn main() -> anyhow::Result<()> {
             rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
             telemetry: Some(telemetry),
             demo_bus: Some(demo_bus.clone()),
+            optouts: Some(Arc::clone(&optouts)),
+            callback_dispatcher: Some(Arc::clone(&callback_dispatcher)),
+            fallback_dispatcher: Some(Arc::clone(&fallback_dispatcher)),
+            billing: Some(Arc::clone(&billing)),
+            wal_replay: args.wal_replay,
         },
         Arc::clone(&metrics),
     )?;
@@ -130,6 +197,10 @@ async fn main() -> anyhow::Result<()> {
         smpp_addr = ?args.smpp_addr,
         workers = num_workers,
         wal_dir = %args.wal_dir.display(),
+        require_auth = args.require_auth,
+        wal_replay = args.wal_replay,
+        max_inflight = args.max_inflight,
+        oauth_configured = oauth.has_credentials_configured(),
         "engine-core HTTP/2 server listening"
     );
 
@@ -147,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
         OltpCache::with_defaults()
     };
 
-    let state = Arc::new(EngineState::with_config(
+    let mut state = EngineState::with_config(
         workers,
         metrics,
         args.hmac_secret,
@@ -157,6 +228,22 @@ async fn main() -> anyhow::Result<()> {
         args.clickhouse_addr,
         args.clickhouse_user,
         args.clickhouse_password,
-    ));
-    serve(listener, state).await
+    );
+    state.require_auth = args.require_auth;
+    state.max_inflight_per_worker = args.max_inflight;
+    state.optouts = optouts;
+    state.billing = billing;
+    state.callback_dispatcher = callback_dispatcher;
+    state.fallback_dispatcher = fallback_dispatcher;
+    state.oauth = oauth;
+    let state = Arc::new(state);
+
+    serve_until(listener, Arc::clone(&state), shutdown_signal()).await?;
+
+    tracing::info!("shutting down pinned workers and flushing WAL shards");
+    for w in &state.workers {
+        w.shutdown();
+    }
+    drop(state);
+    Ok(())
 }

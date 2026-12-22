@@ -18,12 +18,17 @@ use hdrhistogram::Histogram;
 use smpp_client::SmppClient;
 use timing_wheel::TimingWheel;
 use tokio::sync::{oneshot, Notify};
-use wal::{WalConfig, WalWriter};
+use wal::{encode_completed, encode_pending, PendingWalRecord, WalConfig, WalReader, WalWriter};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::billing::{BillingTracker, BillingType};
+use crate::callback_dispatcher::{ClientCallbackDispatcher, ClientCallbackJob, WebhookTarget};
+use crate::conversation_router::{ConversationRouter, OutboundContext};
 use crate::demo::DemoEventBus;
 use crate::dlq::DeadLetterQueue;
+use crate::fallback::{self, FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
 use crate::fsm::{rcs_payload_to_sms_text, MessageEntry, MessageState, WebhookOutcome};
+use crate::phone::{self, OptOutRegistry};
 use crate::rbm_pool::{RbmClientPool, RbmOutcome};
 use crate::ring::LockFreeRingBuffer;
 use crate::telemetry::{TelemetryCollector, TelemetryEvent};
@@ -36,19 +41,37 @@ pub enum RbmWebhookEvent {
     UserMessage,
 }
 
+/// Optional metadata attached to rich or multi-tenant outbound messages.
+/// Zero overhead when omitted on simple benchmark payloads.
+#[derive(Debug, Clone)]
+pub struct SendMessageMeta {
+    pub account_id: String,
+    pub agent_id: String,
+    pub campaign_id: String,
+    pub ext_id: Option<String>,
+    pub webhook: Option<WebhookTarget>,
+    pub fallback_policy: Option<FallbackPolicy>,
+    pub billing_type: BillingType,
+    pub agent_enabled_fallback: bool,
+    pub is_plain_text: bool,
+    pub text_len: usize,
+}
+
 /// Single message item inside a batched worker command.
 pub struct BatchMessage {
     pub msg_id: String,
     pub msisdn: String,
     pub payload: Bytes,
+    pub meta: Option<Box<SendMessageMeta>>,
 }
 
-/// Commands routed to a pinned worker via its lock-free ring buffer.
+/// Commands routed to a pinned worker via its dual-priority lock-free ring buffers.
 pub enum WorkerCommand {
     SendMessage {
         msg_id: String,
         msisdn: String,
         payload: Bytes,
+        meta: Option<Box<SendMessageMeta>>,
         wal_ack: oneshot::Sender<Result<(), ()>>,
     },
     SendBatch {
@@ -60,9 +83,24 @@ pub enum WorkerCommand {
         event: RbmWebhookEvent,
         enqueued_at: Instant,
     },
-    /// Zero-allocation fast path for customer inbound MO messages (`USER_MESSAGE`).
+    /// Customer inbound MO message (`USER_MESSAGE`). Zero allocation when `text`/`agent_id` are `None`.
     UserMessage {
         msisdn_hash: u64,
+        enqueued_at: Instant,
+        text: Option<String>,
+        agent_id: Option<String>,
+    },
+    /// Action button click event reported by RBM.
+    Click {
+        msg_id: String,
+        msisdn_hash: u64,
+        button_type: String,
+        label: String,
+        enqueued_at: Instant,
+    },
+    /// Message TTL revoked by the RBM gateway before delivery.
+    TtlExpired {
+        msg_id: String,
         enqueued_at: Instant,
     },
 }
@@ -172,12 +210,19 @@ pub struct EngineMetrics {
     pub wal_errors: AtomicU64,
     pub duplicate_idempotency: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub high_prio_processed: AtomicU64,
+    pub wal_replayed: AtomicU64,
+    pub clicks: AtomicU64,
+    pub optout_blocked: AtomicU64,
+    pub optout_auto: AtomicU64,
 }
 
-/// Handle used by the HTTP/2 edge server to push commands into a worker's ring buffer.
+/// Handle used by the HTTP/2 edge server to push commands into a worker's
+/// dual-priority lock-free ring buffers.
 pub struct WorkerHandle {
     pub id: usize,
-    ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
+    high_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
+    low_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
@@ -185,10 +230,18 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Attempts to enqueue a command into this worker's lock-free ring buffer.
+    /// Attempts to enqueue a high-priority command (webhooks, MO, clicks, TTL revocations, priority sends).
+    #[inline]
+    pub fn try_enqueue_high(&self, cmd: WorkerCommand) -> Result<(), WorkerCommand> {
+        self.high_ring.try_push(cmd)?;
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    /// Attempts to enqueue a standard-priority command into this worker's low-priority ring buffer.
     #[inline]
     pub fn try_enqueue(&self, cmd: WorkerCommand) -> Result<(), WorkerCommand> {
-        self.ring.try_push(cmd)?;
+        self.low_ring.try_push(cmd)?;
         self.notify.notify_one();
         Ok(())
     }
@@ -215,7 +268,7 @@ impl Drop for WorkerHandle {
 }
 
 /// Configuration for spawning pinned workers.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WorkerConfig {
     pub ring_capacity: usize,
     pub wal_dir: PathBuf,
@@ -226,6 +279,11 @@ pub struct WorkerConfig {
     pub rcs_timeout: Duration,
     pub telemetry: Option<Arc<TelemetryCollector>>,
     pub demo_bus: Option<DemoEventBus>,
+    pub optouts: Option<Arc<OptOutRegistry>>,
+    pub callback_dispatcher: Option<Arc<ClientCallbackDispatcher>>,
+    pub fallback_dispatcher: Option<Arc<MultichannelFallbackDispatcher>>,
+    pub billing: Option<Arc<BillingTracker>>,
+    pub wal_replay: bool,
 }
 
 /// Spawns `num_workers` OS threads pinned to available CPU cores.
@@ -244,12 +302,14 @@ pub fn spawn_workers(
             Some(available_cores[id % available_cores.len()])
         };
 
-        let ring = Arc::new(LockFreeRingBuffer::with_capacity(config.ring_capacity));
+        let high_ring = Arc::new(LockFreeRingBuffer::with_capacity(config.ring_capacity));
+        let low_ring = Arc::new(LockFreeRingBuffer::with_capacity(config.ring_capacity));
         let notify = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(AtomicU64::new(0));
 
-        let w_ring = Arc::clone(&ring);
+        let w_high_ring = Arc::clone(&high_ring);
+        let w_low_ring = Arc::clone(&low_ring);
         let w_notify = Arc::clone(&notify);
         let w_shutdown = Arc::clone(&shutdown);
         let w_inflight = Arc::clone(&inflight);
@@ -275,7 +335,8 @@ pub fn spawn_workers(
                 rt.block_on(local.run_until(run_worker_loop(
                     id,
                     w_config,
-                    w_ring,
+                    w_high_ring,
+                    w_low_ring,
                     w_notify,
                     w_shutdown,
                     w_inflight,
@@ -285,7 +346,8 @@ pub fn spawn_workers(
 
         handles.push(WorkerHandle {
             id,
-            ring,
+            high_ring,
+            low_ring,
             notify,
             shutdown,
             inflight,
@@ -299,6 +361,7 @@ pub fn spawn_workers(
 const CONV_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 const DELIVERED_BLOOM_ITEMS: usize = 250_000;
 const DELIVERED_BLOOM_ROTATE: Duration = Duration::from_secs(60);
+const MAX_TRACKED_META: usize = 200_000;
 
 #[inline]
 fn now_epoch_ms() -> u64 {
@@ -310,9 +373,15 @@ fn now_epoch_ms() -> u64 {
 
 struct WorkerLocalState {
     fsm: HashMap<String, MessageEntry>,
+    /// Optional per-message metadata (only populated when `meta.is_some()`).
+    msg_meta: HashMap<String, Box<SendMessageMeta>>,
     /// Compact 24h conversational window table (`xxh3_64(msisdn)` -> `expires_at_ms`).
     /// Separated from dispatch FSM so open sessions never block fallback/eviction.
     conversations: HashMap<u64, u64>,
+    /// Thread-local conversation ownership table for multi-tenant inbound routing.
+    conversation_router: ConversationRouter,
+    /// Optional reverse index (`xxh3_64(msisdn)` -> `msisdn`), populated only when `meta.is_some()`.
+    msisdn_by_hash: HashMap<u64, String>,
     recent_delivered_primary: BloomFilter,
     recent_delivered_secondary: BloomFilter,
     recent_delivered_rotated: Instant,
@@ -322,10 +391,51 @@ struct WorkerLocalState {
     smpp: Option<Arc<SmppClient>>,
     telemetry: Arc<TelemetryCollector>,
     demo_bus: DemoEventBus,
+    optouts: Arc<OptOutRegistry>,
+    callback_dispatcher: Arc<ClientCallbackDispatcher>,
+    fallback_dispatcher: Arc<MultichannelFallbackDispatcher>,
+    billing: Arc<BillingTracker>,
+    wal: Arc<WalWriter>,
+    wal_replay: bool,
     rcs_timeout: Duration,
 }
 
 impl WorkerLocalState {
+    #[inline]
+    fn mark_wal_completed(&self, msg_id: &str) {
+        if self.wal_replay {
+            let _ = self.wal.enqueue_bytes(encode_completed(msg_id));
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_client_callback(
+        &self,
+        target: &WebhookTarget,
+        callback_type: &'static str,
+        msg_id: &str,
+        msisdn: &str,
+        event_name: &str,
+        ext_id: Option<String>,
+        data: Option<String>,
+        error_code: Option<u16>,
+        error_message: Option<String>,
+    ) {
+        self.callback_dispatcher.enqueue(ClientCallbackJob {
+            target: target.clone(),
+            callback_type,
+            message_id: msg_id.to_string(),
+            msisdn: msisdn.to_string(),
+            event_name: event_name.to_string(),
+            ext_id,
+            error_code,
+            error_message,
+            data,
+            timestamp_ms: now_epoch_ms(),
+        });
+    }
+
     #[inline]
     fn record_delivered_rcs(&mut self, msg_id: &str) {
         if self.recent_delivered_rotated.elapsed() >= DELIVERED_BLOOM_ROTATE {
@@ -346,8 +456,10 @@ impl WorkerLocalState {
             || self.recent_delivered_secondary.contains(&h)
     }
 
+    /// Updates the 24h conversational window for `msisdn_hash` and returns `true`
+    /// when a new session is opened (or an expired session is re-opened).
     #[inline]
-    fn handle_user_message(&mut self, msisdn_hash: u64) {
+    fn handle_user_message(&mut self, msisdn_hash: u64) -> bool {
         let now = now_epoch_ms();
         let expires_at = now.saturating_add(CONV_WINDOW_MS);
         self.metrics.inbound_mo.fetch_add(1, Ordering::Relaxed);
@@ -357,13 +469,13 @@ impl WorkerLocalState {
                 self.metrics
                     .conversation_multi_turn
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             *exp = expires_at;
             self.metrics
                 .conversation_sessions_opened
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
         }
         self.conversations.insert(msisdn_hash, expires_at);
         self.metrics
@@ -372,6 +484,7 @@ impl WorkerLocalState {
         self.metrics
             .conversation_active
             .fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn prune_expired_conversations(&mut self) {
@@ -409,25 +522,140 @@ impl WorkerLocalState {
     }
 
     fn trigger_fallback(&mut self, msg_id: &str) {
-        let Some(entry) = self.fsm.get_mut(msg_id) else {
-            return;
+        let (msisdn, payload) = {
+            let Some(entry) = self.fsm.get_mut(msg_id) else {
+                return;
+            };
+
+            // Invariant check: never fallback if RCS already confirmed
+            if matches!(entry.state, MessageState::DeliveredRcs | MessageState::ReadRcs) {
+                self.metrics.duplicate_deliveries.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+
+            if !entry.trigger_fallback() {
+                return;
+            }
+            (entry.msisdn.clone(), entry.payload.clone())
         };
 
-        // Invariant check: never fallback if RCS already confirmed
-        if matches!(entry.state, MessageState::DeliveredRcs | MessageState::ReadRcs) {
-            self.metrics.duplicate_deliveries.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+        let meta = if !self.msg_meta.is_empty() {
+            self.msg_meta.get(msg_id).cloned()
+        } else {
+            None
+        };
 
-        if !entry.trigger_fallback() {
-            return;
-        }
+        let channel = if let Some(ref m) = meta {
+            if let Some(ref policy) = m.fallback_policy {
+                fallback::resolve_fallback_channel(
+                    m.agent_enabled_fallback,
+                    policy,
+                    m.is_plain_text,
+                    m.text_len,
+                )
+            } else {
+                FallbackChannel::Sms
+            }
+        } else {
+            FallbackChannel::Sms
+        };
 
-        self.metrics.fallback_sms.fetch_add(1, Ordering::Relaxed);
-        let msisdn = entry.msisdn.clone();
-        let payload = entry.payload.clone();
-        let sms_text = rcs_payload_to_sms_text(&payload);
         let msg_id_owned = msg_id.to_string();
+        match channel {
+            FallbackChannel::None => {
+                self.fallback_dispatcher.record_skipped();
+                if let Some(ref m) = meta {
+                    if let Some(ref wh) = m.webhook {
+                        self.emit_client_callback(
+                            wh,
+                            "event",
+                            &msg_id_owned,
+                            &msisdn,
+                            "fallback_skipped",
+                            m.ext_id.clone(),
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                if !msg_id.starts_with("demo-") {
+                    self.fsm.remove(msg_id);
+                    self.msg_meta.remove(msg_id);
+                    self.mark_wal_completed(msg_id);
+                }
+                return;
+            }
+            FallbackChannel::Whatsapp => {
+                let body = meta
+                    .as_ref()
+                    .and_then(|m| m.fallback_policy.as_ref())
+                    .and_then(|p| p.fallback_body.clone())
+                    .unwrap_or_else(|| rcs_payload_to_sms_text(&payload));
+                self.fallback_dispatcher
+                    .dispatch_whatsapp(&msg_id_owned, &msisdn, &body);
+                if let Some(ref m) = meta {
+                    if let Some(ref wh) = m.webhook {
+                        self.emit_client_callback(
+                            wh,
+                            "event",
+                            &msg_id_owned,
+                            &msisdn,
+                            "fallback_whatsapp",
+                            m.ext_id.clone(),
+                            Some(body),
+                            None,
+                            None,
+                        );
+                    }
+                }
+                if !msg_id.starts_with("demo-") {
+                    self.fsm.remove(msg_id);
+                    self.msg_meta.remove(msg_id);
+                    self.mark_wal_completed(msg_id);
+                }
+                return;
+            }
+            FallbackChannel::Email => {
+                let body = meta
+                    .as_ref()
+                    .and_then(|m| m.fallback_policy.as_ref())
+                    .and_then(|p| p.fallback_body.clone())
+                    .unwrap_or_else(|| rcs_payload_to_sms_text(&payload));
+                self.fallback_dispatcher
+                    .dispatch_email(&msg_id_owned, &msisdn, &body);
+                if let Some(ref m) = meta {
+                    if let Some(ref wh) = m.webhook {
+                        self.emit_client_callback(
+                            wh,
+                            "event",
+                            &msg_id_owned,
+                            &msisdn,
+                            "fallback_email",
+                            m.ext_id.clone(),
+                            Some(body),
+                            None,
+                            None,
+                        );
+                    }
+                }
+                if !msg_id.starts_with("demo-") {
+                    self.fsm.remove(msg_id);
+                    self.msg_meta.remove(msg_id);
+                    self.mark_wal_completed(msg_id);
+                }
+                return;
+            }
+            FallbackChannel::Sms => {}
+        }
+
+        self.fallback_dispatcher.record_sms();
+        self.metrics.fallback_sms.fetch_add(1, Ordering::Relaxed);
+        let sms_text = meta
+            .as_ref()
+            .and_then(|m| m.fallback_policy.as_ref())
+            .and_then(|p| p.fallback_body.clone())
+            .unwrap_or_else(|| rcs_payload_to_sms_text(&payload));
         let metrics = Arc::clone(&self.metrics);
         let telemetry = Arc::clone(&self.telemetry);
         let need_tel = telemetry.is_enabled();
@@ -454,57 +682,113 @@ impl WorkerLocalState {
                 .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "FALLBACK_SMS", Some(&sms_text));
         }
 
+        if let Some(ref m) = meta {
+            if let Some(ref wh) = m.webhook {
+                self.emit_client_callback(
+                    wh,
+                    "event",
+                    &msg_id_owned,
+                    &msisdn,
+                    "fallback_sms",
+                    m.ext_id.clone(),
+                    Some(sms_text.clone()),
+                    None,
+                    None,
+                );
+            }
+        }
+
         if let Some(smpp) = self.smpp.as_ref().map(Arc::clone) {
-            if entry.mark_sent_sms() {
-                metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
-                if need_tel {
-                    telemetry.emit(TelemetryEvent {
-                        message_id: msg_id_owned.clone(),
-                        campaign_id: "camp-default",
-                        client_id: "default",
-                        msisdn_hash,
-                        channel: "SMS",
-                        status: "SENT_SMS",
-                        latency_us: 250,
-                        timestamp_ms: TelemetryEvent::now_ms(),
+            if let Some(entry) = self.fsm.get_mut(msg_id) {
+                if entry.mark_sent_sms() {
+                    metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
+                    if need_tel {
+                        telemetry.emit(TelemetryEvent {
+                            message_id: msg_id_owned.clone(),
+                            campaign_id: "camp-default",
+                            client_id: "default",
+                            msisdn_hash,
+                            channel: "SMS",
+                            status: "SENT_SMS",
+                            latency_us: 250,
+                            timestamp_ms: TelemetryEvent::now_ms(),
+                        });
+                    }
+                    if need_demo {
+                        self.demo_bus
+                            .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
+                    }
+                    let msisdn_send = msisdn.clone();
+                    let msg_id_send = msg_id_owned.clone();
+                    tokio::task::spawn_local(async move {
+                        match smpp
+                            .submit_sm("MotorRCS", &msisdn_send, sms_text.as_bytes())
+                            .await
+                        {
+                            Ok(_resp) => {}
+                            Err(err) => {
+                                tracing::debug!(msg_id = %msg_id_send, error = %err, "SMPP fallback submit_sm failed");
+                            }
+                        }
                     });
                 }
-                if need_demo {
-                    self.demo_bus
-                        .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
-                }
-                tokio::task::spawn_local(async move {
-                    match smpp.submit_sm("MotorRCS", &msisdn, sms_text.as_bytes()).await {
-                        Ok(_resp) => {}
-                        Err(err) => {
-                            tracing::debug!(msg_id = %msg_id_owned, error = %err, "SMPP fallback submit_sm failed");
-                        }
-                    }
-                });
             }
         } else {
             // No SMPP server configured: still mark SentSms for FSM completeness
-            let _ = entry.mark_sent_sms();
+            if let Some(entry) = self.fsm.get_mut(msg_id) {
+                let _ = entry.mark_sent_sms();
+            }
             metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
             self.demo_bus
                 .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
         }
         if !msg_id.starts_with("demo-") {
             self.fsm.remove(msg_id);
+            self.msg_meta.remove(msg_id);
+            self.mark_wal_completed(msg_id);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     worker_id: usize,
     config: WorkerConfig,
-    ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
+    high_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
+    low_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     notify: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
     metrics: Arc<EngineMetrics>,
 ) {
     let wal_path = config.wal_dir.join(format!("worker_{worker_id}.wal"));
+    let replayed_records: Vec<PendingWalRecord> = if config.wal_replay && wal_path.exists() {
+        match WalReader::open(&wal_path).and_then(|mut r| r.replay_pending()) {
+            Ok(pending) => {
+                if !pending.is_empty() {
+                    tracing::info!(
+                        worker = worker_id,
+                        count = pending.len(),
+                        path = %wal_path.display(),
+                        "replaying pending WAL records"
+                    );
+                }
+                pending
+            }
+            Err(err) => {
+                tracing::warn!(
+                    worker = worker_id,
+                    path = %wal_path.display(),
+                    error = %err,
+                    "failed to replay WAL; continuing startup"
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
     let wal = match WalWriter::open(&wal_path, config.wal_config) {
         Ok(w) => Arc::new(w),
         Err(err) => {
@@ -521,6 +805,23 @@ async fn run_worker_loop(
         .clone()
         .unwrap_or_else(TelemetryCollector::noop);
     let demo_bus = config.demo_bus.clone().unwrap_or_default();
+    let optouts = config
+        .optouts
+        .clone()
+        .unwrap_or_else(|| Arc::new(OptOutRegistry::new()));
+    let callback_dispatcher = config
+        .callback_dispatcher
+        .clone()
+        .unwrap_or_else(ClientCallbackDispatcher::noop);
+    let fallback_dispatcher = config
+        .fallback_dispatcher
+        .clone()
+        .unwrap_or_else(|| MultichannelFallbackDispatcher::new(None, None));
+    let billing = config
+        .billing
+        .clone()
+        .unwrap_or_else(|| Arc::new(BillingTracker::new()));
+    let wal_replay = config.wal_replay;
 
     let smpp = if let Some(smpp_addr) = config.smpp_addr {
         match SmppClient::connect(smpp_addr, &format!("motor-{worker_id}"), "secret", 256).await {
@@ -568,7 +869,10 @@ async fn run_worker_loop(
 
     let local_state = Rc::new(RefCell::new(WorkerLocalState {
         fsm: HashMap::with_capacity(8192),
+        msg_meta: HashMap::new(),
         conversations: HashMap::with_capacity(8192),
+        conversation_router: ConversationRouter::new(),
+        msisdn_by_hash: HashMap::new(),
         recent_delivered_primary: BloomFilter::with_false_pos(0.001)
             .expected_items(DELIVERED_BLOOM_ITEMS),
         recent_delivered_secondary: BloomFilter::with_false_pos(0.001)
@@ -580,13 +884,81 @@ async fn run_worker_loop(
         smpp,
         telemetry,
         demo_bus,
+        optouts,
+        callback_dispatcher,
+        fallback_dispatcher,
+        billing,
+        wal: Arc::clone(&wal),
+        wal_replay,
         rcs_timeout: config.rcs_timeout,
     }));
+
+    // Enqueue recovered pending WAL records into FSM + RBM dispatch pool.
+    if !replayed_records.is_empty() {
+        for rec in replayed_records {
+            metrics.wal_replayed.fetch_add(1, Ordering::Relaxed);
+            let msg_id = rec.msg_id;
+            let msisdn = rec.msisdn;
+            let payload = rec.payload;
+            {
+                let mut st = local_state.borrow_mut();
+                st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
+                st.fsm.insert(
+                    msg_id.clone(),
+                    MessageEntry::new(msisdn.clone(), payload.clone()),
+                );
+                inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+            }
+            let pool = Arc::clone(&rbm_pool);
+            let m_rbm = Arc::clone(&metrics);
+            let inf_rbm = Arc::clone(&inflight);
+            let st_inner = Rc::clone(&local_state);
+            tokio::task::spawn_local(async move {
+                match pool.dispatch(&msg_id, payload.clone()).await {
+                    Ok(RbmOutcome::Accepted) => {
+                        m_rbm.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
+                        let mut st = st_inner.borrow_mut();
+                        let timeout = st.rcs_timeout;
+                        let is_queued = st
+                            .fsm
+                            .get(&msg_id)
+                            .is_some_and(|e| e.state == MessageState::Queued);
+                        if is_queued {
+                            let handle = st.wheel.schedule(timeout, msg_id.clone());
+                            if let Some(e) = st.fsm.get_mut(&msg_id) {
+                                e.mark_sent_rcs(handle);
+                            }
+                            st.emit_event(&msg_id, &msisdn, "RCS", "SENT_RCS");
+                        }
+                    }
+                    Ok(RbmOutcome::NoRcs) => {
+                        let mut st = st_inner.borrow_mut();
+                        st.trigger_fallback(&msg_id);
+                        inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
+                        m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                        let mut st = st_inner.borrow_mut();
+                        st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
+                        if !st.dlq.push(msg_id.clone(), msisdn.clone(), payload, 0) {
+                            if let Some(e) = st.fsm.get_mut(&msg_id) {
+                                e.mark_failed();
+                            }
+                            st.emit_event(&msg_id, &msisdn, "RCS", "FAILED");
+                            st.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            st.mark_wal_completed(&msg_id);
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     struct PendingSend {
         msg_id: String,
         msisdn: String,
         payload: Bytes,
+        meta: Option<Box<SendMessageMeta>>,
         wal_ack: Option<oneshot::Sender<Result<(), ()>>>,
         batch_ack: Option<Arc<BatchAck>>,
     }
@@ -633,17 +1005,25 @@ async fn run_worker_loop(
 
     loop {
         while send_batch.len() < 4096 {
-            match ring.try_pop() {
+            let next_cmd = if let Some(cmd) = high_ring.try_pop() {
+                metrics.high_prio_processed.fetch_add(1, Ordering::Relaxed);
+                Some(cmd)
+            } else {
+                low_ring.try_pop()
+            };
+            match next_cmd {
                 Some(WorkerCommand::SendMessage {
                     msg_id,
                     msisdn,
                     payload,
+                    meta,
                     wal_ack,
                 }) => {
                     send_batch.push(PendingSend {
                         msg_id,
                         msisdn,
                         payload,
+                        meta,
                         wal_ack: Some(wal_ack),
                         batch_ack: None,
                     });
@@ -659,6 +1039,7 @@ async fn run_worker_loop(
                             msg_id: item.msg_id,
                             msisdn: item.msisdn,
                             payload: item.payload,
+                            meta: item.meta,
                             wal_ack: None,
                             batch_ack: Some(Arc::clone(&ack)),
                         });
@@ -667,11 +1048,138 @@ async fn run_worker_loop(
                 Some(WorkerCommand::UserMessage {
                     msisdn_hash,
                     enqueued_at,
+                    text,
+                    agent_id,
                 }) => {
                     metrics
                         .callback_queue
                         .record(enqueued_at.elapsed().as_micros() as u64);
-                    local_state.borrow_mut().handle_user_message(msisdn_hash);
+                    let mut st = local_state.borrow_mut();
+                    let new_session = st.handle_user_message(msisdn_hash);
+                    st.billing.record_basic();
+                    if new_session {
+                        st.billing.record_session();
+                    }
+                    if let Some(ref t) = text {
+                        if phone::is_optout_keyword(t) {
+                            if let Some(msisdn) = st.msisdn_by_hash.get(&msisdn_hash).cloned() {
+                                if !st.optouts.is_opted_out(&msisdn) {
+                                    st.optouts.opt_out(&msisdn, "keyword");
+                                    st.metrics.optout_auto.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    if !st.conversation_router.is_empty() {
+                        if let Some(ctx) = st
+                            .conversation_router
+                            .resolve_inbound_owner(msisdn_hash, agent_id.as_deref())
+                        {
+                            if let Some(wh) = ctx.webhook.clone() {
+                                let msg_id = ctx.msg_id.clone();
+                                let ext_id = ctx.ext_id.clone();
+                                let msisdn = st
+                                    .msisdn_by_hash
+                                    .get(&msisdn_hash)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                st.emit_client_callback(
+                                    &wh,
+                                    "message",
+                                    &msg_id,
+                                    &msisdn,
+                                    "received",
+                                    ext_id,
+                                    text,
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(WorkerCommand::Click {
+                    msg_id,
+                    msisdn_hash,
+                    button_type,
+                    label,
+                    enqueued_at,
+                }) => {
+                    metrics
+                        .callback_queue
+                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    let mut st = local_state.borrow_mut();
+                    st.metrics.clicks.fetch_add(1, Ordering::Relaxed);
+                    st.billing.record_click();
+
+                    let mut msisdn_opt: Option<String> = None;
+                    let mut cancel_timer = None;
+                    if let Some(entry) = st.fsm.get_mut(&msg_id) {
+                        msisdn_opt = Some(entry.msisdn.clone());
+                        cancel_timer = entry.timer.take();
+                        if matches!(entry.state, MessageState::Queued | MessageState::SentRcs) {
+                            let _ = entry.on_rcs_delivered();
+                        }
+                    }
+                    if let Some(h) = cancel_timer {
+                        st.wheel.cancel(h);
+                    }
+                    if msisdn_opt.is_none() && !st.msisdn_by_hash.is_empty() {
+                        msisdn_opt = st.msisdn_by_hash.get(&msisdn_hash).cloned();
+                    }
+                    let msisdn = msisdn_opt.unwrap_or_default();
+
+                    let mut dispatched_cb = false;
+                    if !st.msg_meta.is_empty() {
+                        if let Some(meta) = st.msg_meta.get(&msg_id).cloned() {
+                            if let Some(ref wh) = meta.webhook {
+                                st.emit_client_callback(
+                                    wh,
+                                    "event",
+                                    &msg_id,
+                                    &msisdn,
+                                    "click",
+                                    meta.ext_id.clone(),
+                                    Some(label.clone()),
+                                    None,
+                                    None,
+                                );
+                            }
+                            dispatched_cb = true;
+                        }
+                    }
+                    if !dispatched_cb && !st.conversation_router.is_empty() {
+                        if let Some(ctx) =
+                            st.conversation_router.resolve_inbound_owner(msisdn_hash, None)
+                        {
+                            if let Some(wh) = ctx.webhook.clone() {
+                                let ext_id = ctx.ext_id.clone();
+                                st.emit_client_callback(
+                                    &wh,
+                                    "event",
+                                    &msg_id,
+                                    &msisdn,
+                                    "click",
+                                    ext_id,
+                                    Some(label),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    let _ = button_type;
+                }
+                Some(WorkerCommand::TtlExpired {
+                    msg_id,
+                    enqueued_at,
+                }) => {
+                    metrics
+                        .callback_queue
+                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    let mut st = local_state.borrow_mut();
+                    st.trigger_fallback(&msg_id);
+                    inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
                 }
                 Some(WorkerCommand::RbmWebhook {
                     msg_id,
@@ -688,7 +1196,11 @@ async fn run_worker_loop(
                             RbmWebhookEvent::Read => (entry.on_rcs_read(), false),
                             RbmWebhookEvent::UserMessage => {
                                 let h = xxh3_64(entry.msisdn.as_bytes());
-                                st.handle_user_message(h);
+                                let new_session = st.handle_user_message(h);
+                                st.billing.record_basic();
+                                if new_session {
+                                    st.billing.record_session();
+                                }
                                 continue;
                             }
                         }
@@ -696,6 +1208,23 @@ async fn run_worker_loop(
                         && st.was_recently_delivered_rcs(&msg_id)
                     {
                         st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
+                        if !st.msg_meta.is_empty() {
+                            if let Some(meta) = st.msg_meta.remove(&msg_id) {
+                                if let Some(ref wh) = meta.webhook {
+                                    st.emit_client_callback(
+                                        wh,
+                                        "event",
+                                        &msg_id,
+                                        "",
+                                        "read",
+                                        meta.ext_id.clone(),
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
                         continue;
                     } else {
                         (WebhookOutcome::Discarded, true)
@@ -708,33 +1237,77 @@ async fn run_worker_loop(
                             }
                             let need_emit =
                                 st.telemetry.is_enabled() || st.demo_bus.has_subscribers();
-                            if need_emit {
-                                let msisdn_copy = st
-                                    .fsm
+                            let has_meta = !st.msg_meta.is_empty();
+                            let msisdn_copy = if need_emit || has_meta {
+                                st.fsm
                                     .get(&msg_id)
                                     .map(|e| e.msisdn.clone())
-                                    .unwrap_or_default();
-                                if is_delivered {
-                                    st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
-                                    st.emit_event(&msg_id, &msisdn_copy, "RCS", "DELIVERED_RCS");
-                                    if !msg_id.starts_with("demo-") {
-                                        st.record_delivered_rcs(&msg_id);
-                                        st.fsm.remove(&msg_id);
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if is_delivered {
+                                st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
+                                let billing_type = if has_meta {
+                                    if let Some(meta) = st.msg_meta.get(&msg_id).cloned() {
+                                        if let Some(ref wh) = meta.webhook {
+                                            st.emit_client_callback(
+                                                wh,
+                                                "event",
+                                                &msg_id,
+                                                &msisdn_copy,
+                                                "delivered",
+                                                meta.ext_id.clone(),
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                        if meta.webhook.is_none() && !msg_id.starts_with("demo-") {
+                                            st.msg_meta.remove(&msg_id);
+                                        }
+                                        meta.billing_type
+                                    } else {
+                                        BillingType::Single
                                     }
                                 } else {
-                                    st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
-                                    st.emit_event(&msg_id, &msisdn_copy, "RCS", "READ_RCS");
-                                    st.fsm.remove(&msg_id);
+                                    BillingType::Single
+                                };
+                                st.billing.record_classified(billing_type);
+                                if need_emit {
+                                    st.emit_event(&msg_id, &msisdn_copy, "RCS", "DELIVERED_RCS");
                                 }
-                            } else if is_delivered {
-                                st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
                                 if !msg_id.starts_with("demo-") {
                                     st.record_delivered_rcs(&msg_id);
-                                    st.fsm.remove(&msg_id);
+                                    if st.fsm.remove(&msg_id).is_some() {
+                                        st.mark_wal_completed(&msg_id);
+                                    }
                                 }
                             } else {
                                 st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
-                                st.fsm.remove(&msg_id);
+                                if has_meta {
+                                    if let Some(meta) = st.msg_meta.remove(&msg_id) {
+                                        if let Some(ref wh) = meta.webhook {
+                                            st.emit_client_callback(
+                                                wh,
+                                                "event",
+                                                &msg_id,
+                                                &msisdn_copy,
+                                                "read",
+                                                meta.ext_id.clone(),
+                                                None,
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                if need_emit {
+                                    st.emit_event(&msg_id, &msisdn_copy, "RCS", "READ_RCS");
+                                }
+                                if st.fsm.remove(&msg_id).is_some() {
+                                    st.mark_wal_completed(&msg_id);
+                                }
                             }
                         }
                         WebhookOutcome::Discarded => {
@@ -780,7 +1353,12 @@ async fn run_worker_loop(
         let mut max_seq = 0u64;
         let mut wal_ok = true;
         for item in &send_batch {
-            match wal.enqueue_bytes(item.payload.clone()) {
+            let wal_bytes = if wal_replay {
+                encode_pending(&item.msg_id, &item.msisdn, &item.payload)
+            } else {
+                item.payload.clone()
+            };
+            match wal.enqueue_bytes(wal_bytes) {
                 Ok(seq) => {
                     if seq > max_seq {
                         max_seq = seq;
@@ -815,6 +1393,7 @@ async fn run_worker_loop(
                     msg_id,
                     msisdn,
                     payload,
+                    meta,
                     wal_ack,
                     batch_ack,
                 } in committed_batch
@@ -835,6 +1414,31 @@ async fn run_worker_loop(
                                 msg_id.clone(),
                                 MessageEntry::new(msisdn.clone(), payload.clone()),
                             );
+                            if let Some(meta_box) = meta {
+                                let h = xxh3_64(msisdn.as_bytes());
+                                st.conversation_router.record_outbound(
+                                    h,
+                                    OutboundContext {
+                                        msg_id: msg_id.clone(),
+                                        account_id: meta_box.account_id.clone(),
+                                        agent_id: meta_box.agent_id.clone(),
+                                        campaign_id: meta_box.campaign_id.clone(),
+                                        ext_id: meta_box.ext_id.clone(),
+                                        webhook: meta_box.webhook.clone(),
+                                        sent_at_ms: now_epoch_ms(),
+                                    },
+                                );
+                                if st.msisdn_by_hash.len() < MAX_TRACKED_META
+                                    || st.msisdn_by_hash.contains_key(&h)
+                                {
+                                    st.msisdn_by_hash.insert(h, msisdn.clone());
+                                }
+                                if st.msg_meta.len() < MAX_TRACKED_META
+                                    || st.msg_meta.contains_key(&msg_id)
+                                {
+                                    st.msg_meta.insert(msg_id.clone(), meta_box);
+                                }
+                            }
                             inf.store(st.fsm.len() as u64, Ordering::Relaxed);
                         }
 
@@ -884,6 +1488,24 @@ async fn run_worker_loop(
                                         }
                                         st.emit_event(&msg_id, &msisdn, "RCS", "FAILED");
                                         st.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                                        if !st.msg_meta.is_empty() {
+                                            if let Some(meta) = st.msg_meta.remove(&msg_id) {
+                                                if let Some(ref wh) = meta.webhook {
+                                                    st.emit_client_callback(
+                                                        wh,
+                                                        "event",
+                                                        &msg_id,
+                                                        &msisdn,
+                                                        "failed",
+                                                        meta.ext_id.clone(),
+                                                        None,
+                                                        Some(502),
+                                                        Some("rbm_dispatch_failed".to_string()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        st.mark_wal_completed(&msg_id);
                                     }
                                 }
                             }

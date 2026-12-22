@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
@@ -27,8 +29,14 @@ static ACCEPTED_JSON: &[u8] = br#"{"status":"ACCEPTED","channel":"RCS"}"#;
 static HEALTH_OK: &[u8] = b"ok";
 static NOT_FOUND: &[u8] = br#"{"error":"not_found"}"#;
 static NO_RCS_JSON: &[u8] = br#"{"error":"rcs_not_supported"}"#;
+static NO_RCS_404_JSON: &[u8] = br#"{"error":"User not reachable"}"#;
 static ERR_429_JSON: &[u8] = br#"{"error":"rate_limited"}"#;
 static ERR_503_JSON: &[u8] = br#"{"error":"service_unavailable"}"#;
+static BRANDS_JSON: &[u8] = br#"[{"id":"brand-default","name":"Default Brand"}]"#;
+static AGENTS_JSON: &[u8] =
+    br#"[{"id":"agent-default","brandId":"brand-default","name":"Default Agent"}]"#;
+static CAPABILITIES_MIN_ERR_JSON: &[u8] =
+    br#"{"error":"Requested users amount shouldn't be less than 500"}"#;
 
 /// Capability state of a destination MSISDN in the in-memory directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +61,10 @@ pub struct ChaosConfig {
     pub read_rate: f64,
     pub reply_rate: f64,
     pub multi_reply_rate: f64,
+    pub pubsub_envelope: bool,
+    pub click_rate: f64,
+    pub ttl_revoke_rate: f64,
+    pub use_404_for_no_rcs: bool,
 }
 
 impl Default for ChaosConfig {
@@ -70,6 +82,10 @@ impl Default for ChaosConfig {
             read_rate: 0.0,
             reply_rate: 0.0,
             multi_reply_rate: 0.0,
+            pubsub_envelope: false,
+            click_rate: 0.0,
+            ttl_revoke_rate: 0.0,
+            use_404_for_no_rcs: false,
         }
     }
 }
@@ -192,6 +208,107 @@ fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
     std::str::from_utf8(data.get(start..i)?).ok()
 }
 
+/// Builds the JSON webhook body in either direct format or Pub/Sub push envelope format.
+pub fn build_webhook_body(
+    msg_id: &str,
+    msisdn: &str,
+    event_type: &str,
+    pubsub_envelope: bool,
+) -> Bytes {
+    if !pubsub_envelope {
+        let json = match event_type {
+            "CLICK" => serde_json::json!({
+                "messageId": msg_id,
+                "msisdn": msisdn,
+                "eventType": "CLICK",
+                "buttonType": "url",
+                "label": "Saiba mais",
+            }),
+            "TTL_EXPIRATION_REVOKED" => serde_json::json!({
+                "messageId": msg_id,
+                "msisdn": msisdn,
+                "eventType": "TTL_EXPIRATION_REVOKED",
+            }),
+            _ => {
+                return Bytes::from(format!(
+                    r#"{{"messageId":"{msg_id}","msisdn":"{msisdn}","eventType":"{event_type}"}}"#
+                ));
+            }
+        };
+        return Bytes::from(serde_json::to_vec(&json).expect("serialize direct webhook"));
+    }
+
+    let (attr_type, inner) = match event_type {
+        "DELIVERED" | "READ" => (
+            "event",
+            serde_json::json!({
+                "senderPhoneNumber": msisdn,
+                "eventType": event_type,
+                "messageId": msg_id,
+            }),
+        ),
+        "TTL_EXPIRATION_REVOKED" => (
+            "server_event",
+            serde_json::json!({
+                "senderPhoneNumber": msisdn,
+                "eventType": "TTL_EXPIRATION_REVOKED",
+                "messageId": msg_id,
+            }),
+        ),
+        "USER_MESSAGE" => (
+            "message",
+            serde_json::json!({
+                "senderPhoneNumber": msisdn,
+                "messageId": msg_id,
+                "text": "Sim, quero saber mais!",
+            }),
+        ),
+        "CLICK" => {
+            let postback = serde_json::json!({
+                "event": "click",
+                "type": "url",
+                "data": "Saiba mais",
+                "message_id": msg_id,
+            });
+            let postback_bytes =
+                serde_json::to_vec(&postback).expect("serialize click postback");
+            let postback_b64 = BASE64_STANDARD.encode(postback_bytes);
+            (
+                "message",
+                serde_json::json!({
+                    "senderPhoneNumber": msisdn,
+                    "messageId": msg_id,
+                    "suggestionResponse": {
+                        "type": "ACTION",
+                        "text": "Saiba mais",
+                        "postbackData": postback_b64,
+                    },
+                }),
+            )
+        }
+        _ => (
+            "event",
+            serde_json::json!({
+                "senderPhoneNumber": msisdn,
+                "eventType": event_type,
+                "messageId": msg_id,
+            }),
+        ),
+    };
+
+    let inner_bytes = serde_json::to_vec(&inner).expect("serialize inner pubsub payload");
+    let data_b64 = BASE64_STANDARD.encode(inner_bytes);
+    let outer = serde_json::json!({
+        "message": {
+            "data": data_b64,
+            "attributes": {
+                "type": attr_type,
+            },
+        }
+    });
+    Bytes::from(serde_json::to_vec(&outer).expect("serialize pubsub envelope"))
+}
+
 async fn dispatch_webhook(
     state: Arc<MockState>,
     target_str: &str,
@@ -199,13 +316,12 @@ async fn dispatch_webhook(
     msg_id: &str,
     msisdn: &str,
     event_type: &'static str,
+    pubsub_envelope: bool,
 ) {
     let Some(target) = state.resolve_webhook_target(target_str).await else {
         return;
     };
-    let body_bytes = Bytes::from(format!(
-        r#"{{"messageId":"{msg_id}","msisdn":"{msisdn}","eventType":"{event_type}"}}"#
-    ));
+    let body_bytes = build_webhook_body(msg_id, msisdn, event_type, pubsub_envelope);
     let sig = state.sign_with_cache(secret, &body_bytes);
 
     let slot_idx = (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % state.webhook_pool.len();
@@ -289,6 +405,63 @@ async fn handle_request(
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from(body)))
+                .unwrap())
+        }
+        (&Method::GET, "/v1/brands") => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(BRANDS_JSON)))
+            .unwrap()),
+        (&Method::GET, "/v1/agents") => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(AGENTS_JSON)))
+            .unwrap()),
+        (&Method::POST, "/v1/capabilities") => {
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => Bytes::new(),
+            };
+            let parsed: Option<serde_json::Value> = serde_json::from_slice(&body_bytes).ok();
+            let users = parsed
+                .as_ref()
+                .and_then(|v| v.get("users"))
+                .and_then(|u| u.as_array());
+            let Some(users) = users.filter(|arr| arr.len() >= 500) else {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from_static(CAPABILITIES_MIN_ERR_JSON)))
+                    .unwrap());
+            };
+
+            let has_custom = state.has_custom_numbers.load(Ordering::Acquire);
+            let reachable: Vec<String> = if has_custom {
+                let nums = state.numbers.read().unwrap();
+                users
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|msisdn| {
+                        nums.get(*msisdn)
+                            .copied()
+                            .unwrap_or(NumberCapability::RcsActive)
+                            != NumberCapability::NoRcs
+                    })
+                    .map(|s| s.to_string())
+                    .collect()
+            } else {
+                users
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            };
+
+            let resp = serde_json::json!({ "reachableUsers": reachable });
+            let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(resp_bytes)))
                 .unwrap())
         }
         (&Method::POST, "/admin/numbers") => {
@@ -376,10 +549,15 @@ async fn handle_request(
 
             if cap == NumberCapability::NoRcs {
                 state.injected_errors.fetch_add(1, Ordering::Relaxed);
+                let (status, body) = if chaos.use_404_for_no_rcs {
+                    (StatusCode::NOT_FOUND, NO_RCS_404_JSON)
+                } else {
+                    (StatusCode::UNPROCESSABLE_ENTITY, NO_RCS_JSON)
+                };
                 return Ok(Response::builder()
-                    .status(StatusCode::UNPROCESSABLE_ENTITY)
+                    .status(status)
                     .header("content-type", "application/json")
-                    .body(Full::new(Bytes::from_static(NO_RCS_JSON)))
+                    .body(Full::new(Bytes::from_static(body)))
                     .unwrap());
             }
 
@@ -388,8 +566,26 @@ async fn handle_request(
             if let Some(ref target) = chaos.webhook_target {
                 let ack_roll = state.next_unit_f64();
                 let is_offline = cap == NumberCapability::OfflineTimeout;
+                let ttl_revoked = chaos.ttl_revoke_rate > 0.0
+                    && state.next_unit_f64() < chaos.ttl_revoke_rate;
 
-                if !is_offline && ack_roll >= chaos.drop_ack_rate {
+                if ttl_revoked {
+                    let st = Arc::clone(&state);
+                    let chaos_ref = Arc::clone(&chaos);
+                    let target_ref = target.clone();
+                    tokio::spawn(async move {
+                        dispatch_webhook(
+                            st,
+                            &target_ref,
+                            &chaos_ref.hmac_secret,
+                            &msg_id,
+                            &msisdn,
+                            "TTL_EXPIRATION_REVOKED",
+                            chaos_ref.pubsub_envelope,
+                        )
+                        .await;
+                    });
+                } else if !is_offline && ack_roll >= chaos.drop_ack_rate {
                     let is_late = ack_roll < chaos.drop_ack_rate + chaos.late_ack_rate;
                     let delay_ms = if is_late { chaos.late_ack_delay_ms } else { 0 };
                     let st = Arc::clone(&state);
@@ -402,6 +598,8 @@ async fn handle_request(
                     } else {
                         false
                     };
+                    let send_click =
+                        chaos.click_rate > 0.0 && state.next_unit_f64() < chaos.click_rate;
                     let reply_roll = if chaos.reply_rate > 0.0 || chaos.multi_reply_rate > 0.0 {
                         state.next_unit_f64()
                     } else {
@@ -414,6 +612,7 @@ async fn handle_request(
                         if delay_ms > 0 {
                             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         }
+                        let use_pubsub = chaos_ref.pubsub_envelope;
                         dispatch_webhook(
                             Arc::clone(&st),
                             &target_ref,
@@ -421,6 +620,7 @@ async fn handle_request(
                             &msg_id,
                             &msisdn,
                             "DELIVERED",
+                            use_pubsub,
                         )
                         .await;
                         if send_read && !is_late {
@@ -431,6 +631,19 @@ async fn handle_request(
                                 &msg_id,
                                 &msisdn,
                                 "READ",
+                                use_pubsub,
+                            )
+                            .await;
+                        }
+                        if send_click && !is_late {
+                            dispatch_webhook(
+                                Arc::clone(&st),
+                                &target_ref,
+                                &chaos_ref.hmac_secret,
+                                &msg_id,
+                                &msisdn,
+                                "CLICK",
+                                use_pubsub,
                             )
                             .await;
                         }
@@ -442,6 +655,7 @@ async fn handle_request(
                                 &msg_id,
                                 &msisdn,
                                 "USER_MESSAGE",
+                                use_pubsub,
                             )
                             .await;
                             if send_multi_reply {
@@ -452,6 +666,7 @@ async fn handle_request(
                                     &msg_id,
                                     &msisdn,
                                     "USER_MESSAGE",
+                                    use_pubsub,
                                 )
                                 .await;
                             }
@@ -471,6 +686,7 @@ async fn handle_request(
                             &msg_id,
                             &msisdn,
                             "DELIVERED",
+                            chaos_ref.pubsub_envelope,
                         )
                         .await;
                     });
@@ -599,6 +815,236 @@ mod tests {
         assert_eq!(
             sender.send_request(req2).await.unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    fn decode_pubsub_inner(raw: &[u8]) -> (String, serde_json::Value) {
+        let outer: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let attr_type = outer["message"]["attributes"]["type"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let data_b64 = outer["message"]["data"].as_str().unwrap();
+        let inner_bytes = BASE64_STANDARD.decode(data_b64).unwrap();
+        let inner: serde_json::Value = serde_json::from_slice(&inner_bytes).unwrap();
+        (attr_type, inner)
+    }
+
+    #[test]
+    fn pubsub_envelope_encodes_events_and_messages() {
+        let delivered = build_webhook_body("m-1", "+5511999990001", "DELIVERED", true);
+        let (attr, inner) = decode_pubsub_inner(&delivered);
+        assert_eq!(attr, "event");
+        assert_eq!(inner["senderPhoneNumber"], "+5511999990001");
+        assert_eq!(inner["eventType"], "DELIVERED");
+        assert_eq!(inner["messageId"], "m-1");
+
+        let read = build_webhook_body("m-1", "+5511999990001", "READ", true);
+        let (attr, inner) = decode_pubsub_inner(&read);
+        assert_eq!(attr, "event");
+        assert_eq!(inner["eventType"], "READ");
+
+        let user_msg = build_webhook_body("m-1", "+5511999990001", "USER_MESSAGE", true);
+        let (attr, inner) = decode_pubsub_inner(&user_msg);
+        assert_eq!(attr, "message");
+        assert_eq!(inner["text"], "Sim, quero saber mais!");
+        assert_eq!(inner["senderPhoneNumber"], "+5511999990001");
+        assert_eq!(inner["messageId"], "m-1");
+    }
+
+    #[test]
+    fn click_postback_and_ttl_revoked_formats() {
+        let click_pubsub = build_webhook_body("m-click", "+5511999990002", "CLICK", true);
+        let (attr, inner) = decode_pubsub_inner(&click_pubsub);
+        assert_eq!(attr, "message");
+        assert_eq!(inner["suggestionResponse"]["type"], "ACTION");
+        assert_eq!(inner["suggestionResponse"]["text"], "Saiba mais");
+        let pb_b64 = inner["suggestionResponse"]["postbackData"].as_str().unwrap();
+        let pb_bytes = BASE64_STANDARD.decode(pb_b64).unwrap();
+        let pb: serde_json::Value = serde_json::from_slice(&pb_bytes).unwrap();
+        assert_eq!(pb["event"], "click");
+        assert_eq!(pb["type"], "url");
+        assert_eq!(pb["data"], "Saiba mais");
+        assert_eq!(pb["message_id"], "m-click");
+
+        let click_direct = build_webhook_body("m-click", "+5511999990002", "CLICK", false);
+        let direct_val: serde_json::Value = serde_json::from_slice(&click_direct).unwrap();
+        assert_eq!(direct_val["eventType"], "CLICK");
+        assert_eq!(direct_val["buttonType"], "url");
+        assert_eq!(direct_val["label"], "Saiba mais");
+        assert_eq!(direct_val["messageId"], "m-click");
+        assert_eq!(direct_val["msisdn"], "+5511999990002");
+
+        let ttl_pubsub =
+            build_webhook_body("m-ttl", "+5511999990003", "TTL_EXPIRATION_REVOKED", true);
+        let (attr, inner) = decode_pubsub_inner(&ttl_pubsub);
+        assert_eq!(attr, "server_event");
+        assert_eq!(inner["eventType"], "TTL_EXPIRATION_REVOKED");
+        assert_eq!(inner["senderPhoneNumber"], "+5511999990003");
+        assert_eq!(inner["messageId"], "m-ttl");
+
+        let ttl_direct =
+            build_webhook_body("m-ttl", "+5511999990003", "TTL_EXPIRATION_REVOKED", false);
+        let ttl_val: serde_json::Value = serde_json::from_slice(&ttl_direct).unwrap();
+        assert_eq!(ttl_val["eventType"], "TTL_EXPIRATION_REVOKED");
+        assert_eq!(ttl_val["messageId"], "m-ttl");
+        assert_eq!(ttl_val["msisdn"], "+5511999990003");
+    }
+
+    #[tokio::test]
+    async fn directory_endpoints_and_capabilities_min_500() {
+        let state = Arc::new(MockState::new(ChaosConfig::default()));
+        state.set_number("+5511900000000", NumberCapability::NoRcs);
+        let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = serve(listener, srv_state).await;
+        });
+
+        let mut sender = connect_h2(addr).await.unwrap();
+
+        let brands_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/brands")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let brands_resp = sender.send_request(brands_req).await.unwrap();
+        assert_eq!(brands_resp.status(), StatusCode::OK);
+        let brands_body = brands_resp.into_body().collect().await.unwrap().to_bytes();
+        let brands: serde_json::Value = serde_json::from_slice(&brands_body).unwrap();
+        assert_eq!(brands[0]["id"], "brand-default");
+
+        let agents_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/agents")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let agents_resp = sender.send_request(agents_req).await.unwrap();
+        assert_eq!(agents_resp.status(), StatusCode::OK);
+        let agents_body = agents_resp.into_body().collect().await.unwrap().to_bytes();
+        let agents: serde_json::Value = serde_json::from_slice(&agents_body).unwrap();
+        assert_eq!(agents[0]["id"], "agent-default");
+
+        let small_users: Vec<String> = (0..499).map(|i| format!("+551190000{:04}", i)).collect();
+        let small_body = serde_json::to_vec(&serde_json::json!({ "users": small_users })).unwrap();
+        let cap_small_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/capabilities")
+            .body(Full::new(Bytes::from(small_body)))
+            .unwrap();
+        let cap_small_resp = sender.send_request(cap_small_req).await.unwrap();
+        assert_eq!(cap_small_resp.status(), StatusCode::BAD_REQUEST);
+        let small_err = cap_small_resp.into_body().collect().await.unwrap().to_bytes();
+        let err_json: serde_json::Value = serde_json::from_slice(&small_err).unwrap();
+        assert_eq!(
+            err_json["error"],
+            "Requested users amount shouldn't be less than 500"
+        );
+
+        let full_users: Vec<String> = (0..500).map(|i| format!("+551190000{:04}", i)).collect();
+        let full_body = serde_json::to_vec(&serde_json::json!({ "users": full_users })).unwrap();
+        let cap_ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/capabilities")
+            .body(Full::new(Bytes::from(full_body)))
+            .unwrap();
+        let cap_ok_resp = sender.send_request(cap_ok_req).await.unwrap();
+        assert_eq!(cap_ok_resp.status(), StatusCode::OK);
+        let ok_body = cap_ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_body).unwrap();
+        let reachable = ok_json["reachableUsers"].as_array().unwrap();
+        assert_eq!(reachable.len(), 499);
+    }
+
+    #[tokio::test]
+    async fn use_404_for_no_rcs_returns_not_found_and_ttl_overrides_delivery() {
+        let (wh_listener, wh_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel::<(String, Bytes)>(8);
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = wh_listener.accept().await.unwrap();
+                let tx = wh_tx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let tx = tx.clone();
+                        async move {
+                            let sig = req
+                                .headers()
+                                .get("x-goog-signature")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let _ = tx.send((sig, body)).await;
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let chaos = ChaosConfig {
+            webhook_target: Some(wh_addr.to_string()),
+            hmac_secret: "ttl-secret".to_string(),
+            pubsub_envelope: true,
+            ttl_revoke_rate: 1.0,
+            read_rate: 1.0,
+            click_rate: 1.0,
+            reply_rate: 1.0,
+            use_404_for_no_rcs: true,
+            ..Default::default()
+        };
+        let state = Arc::new(MockState::new(chaos));
+        state.set_number("+5511000000000", NumberCapability::NoRcs);
+        let (listener, addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let srv_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = serve(listener, srv_state).await;
+        });
+
+        let mut sender = connect_h2(addr).await.unwrap();
+
+        let no_rcs_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/phones/+5511000000000/agentMessages")
+            .body(Full::new(Bytes::from_static(
+                br#"{"id":"m-404","msisdn":"+5511000000000","text":"hi"}"#,
+            )))
+            .unwrap();
+        let no_rcs_resp = sender.send_request(no_rcs_req).await.unwrap();
+        assert_eq!(no_rcs_resp.status(), StatusCode::NOT_FOUND);
+        let no_rcs_body = no_rcs_resp.into_body().collect().await.unwrap().to_bytes();
+        let no_rcs_json: serde_json::Value = serde_json::from_slice(&no_rcs_body).unwrap();
+        assert_eq!(no_rcs_json["error"], "User not reachable");
+
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/phones/+5511999990009/agentMessages")
+            .body(Full::new(Bytes::from_static(
+                br#"{"id":"m-ttl","msisdn":"+5511999990009","text":"hi"}"#,
+            )))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(ok_req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+
+        let (sig, wh_body) = tokio::time::timeout(Duration::from_secs(2), wh_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig, sign_hmac_sha512(b"ttl-secret", &wh_body));
+        let (attr, inner) = decode_pubsub_inner(&wh_body);
+        assert_eq!(attr, "server_event");
+        assert_eq!(inner["eventType"], "TTL_EXPIRATION_REVOKED");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), wh_rx.recv())
+                .await
+                .is_err(),
+            "ttl revocation must suppress delivered/read/click/reply webhooks"
         );
     }
 }

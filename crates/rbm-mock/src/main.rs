@@ -46,6 +46,22 @@ struct Args {
     /// Fraction of delivered messages emitting a second USER_MESSAGE turn (0.0..=1.0).
     #[arg(long, default_value_t = 0.0)]
     multi_reply_rate: f64,
+
+    /// Wrap outgoing webhooks in Cloud Pub/Sub push envelope JSON.
+    #[arg(long, default_value_t = false)]
+    pubsub_envelope: bool,
+
+    /// Fraction of delivered messages emitting a CLICK webhook (0.0..=1.0).
+    #[arg(long, default_value_t = 0.0)]
+    click_rate: f64,
+
+    /// Fraction of accepted messages emitting TTL_EXPIRATION_REVOKED instead of delivery events (0.0..=1.0).
+    #[arg(long, default_value_t = 0.0)]
+    ttl_revoke_rate: f64,
+
+    /// Return HTTP 404 {"error":"User not reachable"} instead of 422 for NoRcs numbers.
+    #[arg(long, default_value_t = false)]
+    use_404_for_no_rcs: bool,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -71,6 +87,10 @@ async fn main() -> anyhow::Result<()> {
         read_rate: args.read_rate,
         reply_rate: args.reply_rate,
         multi_reply_rate: args.multi_reply_rate,
+        pubsub_envelope: args.pubsub_envelope,
+        click_rate: args.click_rate,
+        ttl_revoke_rate: args.ttl_revoke_rate,
+        use_404_for_no_rcs: args.use_404_for_no_rcs,
     }));
 
     tracing::info!(addr = %local, webhook_target = ?args.webhook_target, "rbm-mock HTTP/2 server listening");

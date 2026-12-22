@@ -1,11 +1,19 @@
 //! `engine-core`: High-throughput Shared-Nothing RCS/SMS messaging engine.
 
+pub mod billing;
+pub mod callback_dispatcher;
+pub mod conversation_router;
 pub mod demo;
 pub mod dlq;
+pub mod fallback;
 pub mod fsm;
 pub mod idempotency;
+pub mod oauth;
 pub mod oltp;
+pub mod phone;
+pub mod pubsub;
 pub mod rate_limit;
+pub mod rbm_payload;
 pub mod rbm_pool;
 pub mod ring;
 pub mod routing;
@@ -35,18 +43,29 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::billing::BillingTracker;
+use crate::callback_dispatcher::{ClientCallbackDispatcher, WebhookTarget};
 use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
+use crate::fallback::{FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
 use crate::fsm::{make_hmac_template, verify_hmac_sha512_with_template};
 use crate::idempotency::RotatingIdempotencyFilter;
+use crate::oauth::OAuthTokenManager;
 use crate::oltp::OltpCache;
+use crate::phone::OptOutRegistry;
+use crate::pubsub::ParsedRbmEvent;
 use crate::rate_limit::ThreadLocalRateLimiter;
+use crate::rbm_payload::CanonicalMessage;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
-use crate::worker::{BatchMessage, EngineMetrics, RbmWebhookEvent, WorkerCommand, WorkerHandle};
+use crate::worker::{
+    BatchMessage, EngineMetrics, RbmWebhookEvent, SendMessageMeta, WorkerCommand, WorkerHandle,
+};
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
 static WEBHOOK_OK_BODY: &[u8] = br#"{"status":"OK"}"#;
 static UNAUTHORIZED_BODY: &[u8] = br#"{"error":"invalid_hmac_signature"}"#;
+static AUTH_REQUIRED_BODY: &[u8] = br#"{"error":"unauthorized"}"#;
 static BAD_REQUEST_BODY: &[u8] = br#"{"error":"missing_msisdn"}"#;
+static OPTOUT_BLOCKED_BODY: &[u8] = br#"{"error":"optout_blocked"}"#;
 static DUPLICATE_BODY: &[u8] = br#"{"error":"duplicate_idempotency_key"}"#;
 static RATE_LIMIT_BODY: &[u8] = br#"{"error":"rate_limit_exceeded"}"#;
 static OVERLOADED_BODY: &[u8] = br#"{"error":"ring_buffer_full"}"#;
@@ -76,6 +95,12 @@ pub struct EngineState {
     pub hmac_secret: Vec<u8>,
     pub hmac_template: hmac::Hmac<sha2::Sha512>,
     pub next_msg_seq: AtomicU64,
+    pub require_auth: bool,
+    pub optouts: Arc<OptOutRegistry>,
+    pub billing: Arc<BillingTracker>,
+    pub callback_dispatcher: Arc<ClientCallbackDispatcher>,
+    pub fallback_dispatcher: Arc<MultichannelFallbackDispatcher>,
+    pub oauth: Arc<OAuthTokenManager>,
 }
 
 impl EngineState {
@@ -133,6 +158,12 @@ impl EngineState {
             hmac_template: make_hmac_template(hmac_secret.as_bytes()),
             hmac_secret: hmac_secret.into_bytes(),
             next_msg_seq: AtomicU64::new(1),
+            require_auth: false,
+            optouts: Arc::new(OptOutRegistry::new()),
+            billing: Arc::new(BillingTracker::new()),
+            callback_dispatcher: ClientCallbackDispatcher::noop(),
+            fallback_dispatcher: MultichannelFallbackDispatcher::new(None, None),
+            oauth: Arc::new(OAuthTokenManager::new()),
         }
     }
 }
@@ -146,7 +177,7 @@ fn cors_response(
         .status(status)
         .header("content-type", content_type)
         .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
         .header("access-control-allow-headers", "*")
         .body(Full::new(body))
         .unwrap()
@@ -175,6 +206,212 @@ fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
         i += 1;
     }
     std::str::from_utf8(data.get(start..i)?).ok()
+}
+
+fn check_auth(
+    headers: &hyper::HeaderMap,
+    state: &EngineState,
+) -> Result<Option<String>, Response<Full<Bytes>>> {
+    let x_api_key = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    let authorization = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if state.require_auth {
+        match state.oltp.authenticate_request(x_api_key, authorization) {
+            Some(client) => Ok(Some(client.id)),
+            None => Err(static_response(
+                StatusCode::UNAUTHORIZED,
+                "application/json",
+                AUTH_REQUIRED_BODY,
+            )),
+        }
+    } else {
+        Ok(x_api_key.and_then(|k| state.oltp.resolve_client_by_api_key(k)))
+    }
+}
+
+#[inline]
+fn is_high_priority_header(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get("x-priority")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("high"))
+}
+
+fn parse_webhook_target(v: &serde_json::Value) -> Option<WebhookTarget> {
+    if let Some(url) = v.as_str() {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            return Some(WebhookTarget {
+                url: trimmed.to_string(),
+                headers: std::collections::HashMap::new(),
+            });
+        }
+        return None;
+    }
+    serde_json::from_value::<WebhookTarget>(v.clone())
+        .ok()
+        .filter(|t| !t.url.trim().is_empty())
+}
+
+fn parse_fallback_channel_str(s: &str) -> FallbackChannel {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" => FallbackChannel::None,
+        "whatsapp" => FallbackChannel::Whatsapp,
+        "email" => FallbackChannel::Email,
+        _ => FallbackChannel::Sms,
+    }
+}
+
+fn parse_rich_send(
+    raw: &Bytes,
+    msg_id: &str,
+    default_account_id: &str,
+    oltp: &OltpCache,
+) -> Result<(String, Bytes, Box<SendMessageMeta>, bool), String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid_json: {e}"))?;
+
+    let raw_msisdn = v
+        .get("msisdn")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing_msisdn".to_string())?;
+    let msisdn = phone::normalize_msisdn_br(raw_msisdn).unwrap_or_else(|| raw_msisdn.to_string());
+
+    let ext_id = v
+        .get("ext_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let high_prio = v
+        .get("priority")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("high"));
+    let agent_id = v
+        .get("agent_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("agent-default")
+        .to_string();
+    let campaign_id = v
+        .get("campaign_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("camp-default")
+        .to_string();
+    let account_id = v
+        .get("account_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(default_account_id)
+        .to_string();
+    let webhook = v.get("webhook").and_then(parse_webhook_target);
+
+    let has_fallback_fields = v.get("fallback_channel").is_some()
+        || v.get("fallback_body").is_some()
+        || v.get("fallback_sms").is_some()
+        || v.get("fallback_template_id").is_some()
+        || v.get("enabled_fallback").is_some();
+
+    let fallback_policy = if has_fallback_fields {
+        let enabled_fallback = v
+            .get("enabled_fallback")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let channel = v
+            .get("fallback_channel")
+            .and_then(serde_json::Value::as_str)
+            .map(parse_fallback_channel_str)
+            .unwrap_or(FallbackChannel::Sms);
+        let fallback_body = v
+            .get("fallback_body")
+            .or_else(|| v.get("fallback_sms"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let fallback_template_id = v
+            .get("fallback_template_id")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        Some(FallbackPolicy {
+            enabled_fallback,
+            channel,
+            fallback_body,
+            fallback_template_id,
+        })
+    } else {
+        None
+    };
+
+    let agent_enabled_fallback = oltp
+        .agents
+        .get(&agent_id)
+        .map(|a| a.enabled_fallback)
+        .unwrap_or(true);
+
+    let has_canonical = v.get("type").is_some()
+        || v.get("card").is_some()
+        || v.get("carousel").is_some()
+        || v.get("media").is_some()
+        || v.get("suggestions").is_some();
+
+    let (out_payload, billing_type, is_plain_text, text_len) = if has_canonical {
+        let canonical: CanonicalMessage =
+            serde_json::from_value(v).map_err(|e| format!("invalid_canonical_message: {e}"))?;
+        let mut translated =
+            rbm_payload::translate_to_rbm(msg_id, &canonical).map_err(|e| e.to_string())?;
+        if let Some(obj) = translated.as_object_mut() {
+            obj.insert("msisdn".to_string(), serde_json::json!(msisdn));
+        }
+        let payload_bytes = serde_json::to_vec(&translated)
+            .map(Bytes::from)
+            .map_err(|e| format!("serialize_error: {e}"))?;
+
+        let has_suggestions = canonical
+            .suggestions
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        let inferred_type = canonical.msg_type.as_deref().unwrap_or_else(|| {
+            if canonical.carousel.is_some() {
+                "carousel"
+            } else if canonical.card.is_some() {
+                "card"
+            } else if canonical.media.is_some() {
+                "media"
+            } else {
+                "text"
+            }
+        });
+        let text_len = canonical
+            .text
+            .as_deref()
+            .map(|t| t.chars().count())
+            .unwrap_or(0);
+        let is_plain_text = canonical.card.is_none()
+            && canonical.carousel.is_none()
+            && canonical.media.is_none()
+            && !has_suggestions;
+        let bt = billing::classify_message(false, inferred_type, text_len, has_suggestions);
+        (payload_bytes, bt, is_plain_text, text_len)
+    } else {
+        let text_len = v
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(|t| t.chars().count())
+            .unwrap_or(0);
+        let bt = billing::classify_message(false, "text", text_len, false);
+        (raw.clone(), bt, true, text_len)
+    };
+
+    let meta = Box::new(SendMessageMeta {
+        account_id,
+        agent_id,
+        campaign_id,
+        ext_id,
+        webhook,
+        fallback_policy,
+        billing_type,
+        agent_enabled_fallback,
+        is_plain_text,
+        text_len,
+    });
+
+    Ok((msisdn, out_payload, meta, high_prio))
 }
 
 async fn run_ws_session(ws_stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>, state: Arc<EngineState>) {
@@ -283,7 +520,7 @@ async fn handle_http(
         (&Method::GET, "/metrics") => {
             let cbq = state.metrics.callback_queue.snapshot();
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"rss_mb":{:.2}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"fallback_whatsapp":{},"fallback_email":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
@@ -312,12 +549,183 @@ async fn handle_http(
                 state.metrics.wal_errors.load(Ordering::Relaxed),
                 state.metrics.duplicate_idempotency.load(Ordering::Relaxed),
                 state.metrics.rate_limited.load(Ordering::Relaxed),
+                state.metrics.high_prio_processed.load(Ordering::Relaxed),
+                state.metrics.wal_replayed.load(Ordering::Relaxed),
+                state.metrics.clicks.load(Ordering::Relaxed),
+                state.metrics.optout_blocked.load(Ordering::Relaxed),
+                state.metrics.optout_auto.load(Ordering::Relaxed),
+                state.billing.basic.load(Ordering::Relaxed),
+                state.billing.single.load(Ordering::Relaxed),
+                state.billing.sessions.load(Ordering::Relaxed),
+                state.callback_dispatcher.enqueued.load(Ordering::Relaxed),
+                state.callback_dispatcher.delivered.load(Ordering::Relaxed),
+                state.callback_dispatcher.failed.load(Ordering::Relaxed),
+                state.fallback_dispatcher.fallback_whatsapp.load(Ordering::Relaxed),
+                state.fallback_dispatcher.fallback_email.load(Ordering::Relaxed),
                 read_rss_mb(),
             );
             Ok(cors_response(
                 StatusCode::OK,
                 "application/json",
                 Bytes::from(body),
+            ))
+        }
+        (&Method::GET, "/v1/billing/summary") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(state.billing.snapshot_json()),
+            ))
+        }
+        (&Method::GET, "/v1/optouts") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            let json = serde_json::to_vec(&state.optouts.list()).unwrap_or_else(|_| b"[]".to_vec());
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(json),
+            ))
+        }
+        (&Method::POST, "/v1/optouts") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                }
+            };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    br#"{"error":"invalid_json"}"#,
+                ));
+            };
+            let Some(msisdn) = v
+                .get("msisdn")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            };
+            let reason = v
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("manual");
+            state.optouts.opt_out(msisdn, reason);
+            Ok(static_response(
+                StatusCode::OK,
+                "application/json",
+                WEBHOOK_OK_BODY,
+            ))
+        }
+        (&Method::DELETE, "/v1/optouts") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            let body_bytes = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                }
+            };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    br#"{"error":"invalid_json"}"#,
+                ));
+            };
+            let Some(msisdn) = v
+                .get("msisdn")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            };
+            let removed = state.optouts.opt_in(msisdn);
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(format!(r#"{{"status":"OK","removed":{removed}}}"#)),
+            ))
+        }
+        (&Method::GET, "/v1/agents") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            let agents: Vec<serde_json::Value> = state
+                .oltp
+                .list_agents()
+                .into_iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id,
+                        "account_id": a.account_id,
+                        "gw_id": a.gw_id,
+                        "name": a.name,
+                        "provider": a.provider,
+                        "enabled_fallback": a.enabled_fallback,
+                        "sms_sender_id": a.sms_sender_id,
+                        "billing_config": a.billing_config,
+                        "active": a.active,
+                    })
+                })
+                .collect();
+            let json = serde_json::to_vec(&agents).unwrap_or_else(|_| b"[]".to_vec());
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(json),
+            ))
+        }
+        (&Method::GET, "/v1/brands") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
+            let brands: Vec<serde_json::Value> = state
+                .oltp
+                .list_brands()
+                .into_iter()
+                .map(|b| {
+                    serde_json::json!({
+                        "id": b.id,
+                        "account_id": b.account_id,
+                        "name": b.name,
+                        "display_name": b.display_name,
+                    })
+                })
+                .collect();
+            let json = serde_json::to_vec(&brands).unwrap_or_else(|_| b"[]".to_vec());
+            Ok(cors_response(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from(json),
             ))
         }
         (&Method::GET, "/v1/analytics/history") => {
@@ -373,6 +781,7 @@ async fn handle_http(
                 msg_id: msg_id.clone(),
                 msisdn: msisdn.clone(),
                 payload: body_bytes,
+                meta: None,
                 wal_ack: tx,
             };
 
@@ -414,7 +823,7 @@ async fn handle_http(
                 .unwrap_or("unknown")
                 .to_string();
             let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
-            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook {
+            let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
                 msg_id,
                 event: RbmWebhookEvent::Read,
                 enqueued_at: Instant::now(),
@@ -480,19 +889,64 @@ async fn handle_http(
                 ));
             }
 
-            let Some(msisdn) = extract_msisdn(&body_bytes) else {
-                return Ok(static_response(
-                    StatusCode::BAD_REQUEST,
-                    "application/json",
-                    BAD_REQUEST_BODY,
-                ));
+            let is_pubsub = pubsub::is_pubsub_envelope(&body_bytes);
+            let direct_event = if !is_pubsub {
+                extract_json_str(&body_bytes, b"\"eventType\"")
+            } else {
+                None
             };
-            let msisdn_hash = xxhash_rust::xxh3::xxh3_64(msisdn);
-            let worker_idx = (msisdn_hash as usize) % state.workers.len();
-            let event_str = extract_json_str(&body_bytes, b"\"eventType\"");
-            if event_str == Some("USER_MESSAGE") {
-                let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::UserMessage {
-                    msisdn_hash,
+            let use_fast_path = !is_pubsub
+                && matches!(
+                    direct_event,
+                    Some("DELIVERED") | Some("READ") | Some("USER_MESSAGE")
+                );
+
+            if use_fast_path {
+                let Some(msisdn) = extract_msisdn(&body_bytes) else {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                };
+                let msisdn_hash = xxhash_rust::xxh3::xxh3_64(msisdn);
+                let worker_idx = (msisdn_hash as usize) % state.workers.len();
+                if direct_event == Some("USER_MESSAGE") {
+                    let text = extract_json_str(&body_bytes, b"\"text\"").map(str::to_string);
+                    if let Some(ref t) = text {
+                        if phone::is_optout_keyword(t) {
+                            let msisdn_str = String::from_utf8_lossy(msisdn);
+                            if !state.optouts.is_opted_out(&msisdn_str) {
+                                state.optouts.opt_out(&msisdn_str, "keyword");
+                                state.metrics.optout_auto.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let _ = state.workers[worker_idx].try_enqueue_high(
+                        WorkerCommand::UserMessage {
+                            msisdn_hash,
+                            enqueued_at: Instant::now(),
+                            text,
+                            agent_id: None,
+                        },
+                    );
+                    return Ok(static_response(
+                        StatusCode::OK,
+                        "application/json",
+                        WEBHOOK_OK_BODY,
+                    ));
+                }
+                let msg_id = extract_json_str(&body_bytes, b"\"messageId\"")
+                    .unwrap_or("unknown")
+                    .to_string();
+                let event = match direct_event {
+                    Some("READ") => RbmWebhookEvent::Read,
+                    _ => RbmWebhookEvent::Delivered,
+                };
+
+                let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
+                    msg_id,
+                    event,
                     enqueued_at: Instant::now(),
                 });
                 return Ok(static_response(
@@ -501,19 +955,108 @@ async fn handle_http(
                     WEBHOOK_OK_BODY,
                 ));
             }
-            let msg_id = extract_json_str(&body_bytes, b"\"messageId\"")
-                .unwrap_or("unknown")
-                .to_string();
-            let event = match event_str {
-                Some("READ") => RbmWebhookEvent::Read,
-                _ => RbmWebhookEvent::Delivered,
+
+            let parsed = match pubsub::parse_rbm_webhook(&body_bytes) {
+                Ok(ev) => ev,
+                Err(err) => {
+                    let err_json = serde_json::json!({ "error": err.to_string() }).to_string();
+                    return Ok(cors_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        Bytes::from(err_json),
+                    ));
+                }
             };
 
-            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook {
-                msg_id,
-                event,
-                enqueued_at: Instant::now(),
-            });
+            let route_worker = |msisdn: &str| -> (u64, usize) {
+                if msisdn.is_empty() {
+                    (0, 0)
+                } else {
+                    let h = xxhash_rust::xxh3::xxh3_64(msisdn.as_bytes());
+                    (h, (h as usize) % state.workers.len())
+                }
+            };
+
+            match parsed {
+                ParsedRbmEvent::Delivered { msg_id, msisdn } => {
+                    let (_, worker_idx) = route_worker(&msisdn);
+                    let _ =
+                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
+                            msg_id,
+                            event: RbmWebhookEvent::Delivered,
+                            enqueued_at: Instant::now(),
+                        });
+                }
+                ParsedRbmEvent::Read { msg_id, msisdn } => {
+                    let (_, worker_idx) = route_worker(&msisdn);
+                    let _ =
+                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
+                            msg_id,
+                            event: RbmWebhookEvent::Read,
+                            enqueued_at: Instant::now(),
+                        });
+                }
+                ParsedRbmEvent::TtlExpired { msg_id, msisdn } => {
+                    let (_, worker_idx) = route_worker(&msisdn);
+                    let _ =
+                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::TtlExpired {
+                            msg_id,
+                            enqueued_at: Instant::now(),
+                        });
+                }
+                ParsedRbmEvent::Click {
+                    msg_id,
+                    msisdn,
+                    button_type,
+                    label,
+                } => {
+                    let (msisdn_hash, worker_idx) = route_worker(&msisdn);
+                    let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::Click {
+                        msg_id,
+                        msisdn_hash,
+                        button_type,
+                        label,
+                        enqueued_at: Instant::now(),
+                    });
+                }
+                ParsedRbmEvent::UserMessage {
+                    msisdn,
+                    agent_id,
+                    text,
+                    file_url,
+                    file_mime: _,
+                    location_query,
+                } => {
+                    if let Some(ref t) = text {
+                        if phone::is_optout_keyword(t) && !state.optouts.is_opted_out(&msisdn) {
+                            state.optouts.opt_out(&msisdn, "keyword");
+                            state.metrics.optout_auto.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let (msisdn_hash, worker_idx) = route_worker(&msisdn);
+                    let data_text = text.or(file_url).or(location_query);
+                    let _ =
+                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::UserMessage {
+                            msisdn_hash,
+                            enqueued_at: Instant::now(),
+                            text: data_text,
+                            agent_id,
+                        });
+                }
+                ParsedRbmEvent::Unsubscribed { msisdn } => {
+                    if !msisdn.is_empty() && !state.optouts.is_opted_out(&msisdn) {
+                        state.optouts.opt_out(&msisdn, "webhook");
+                        state.metrics.optout_auto.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ParsedRbmEvent::Subscribed { msisdn } => {
+                    if !msisdn.is_empty() {
+                        state.optouts.opt_in(&msisdn);
+                    }
+                }
+                ParsedRbmEvent::Typing { .. } | ParsedRbmEvent::Ignored => {}
+            }
+
             Ok(static_response(
                 StatusCode::OK,
                 "application/json",
@@ -521,6 +1064,12 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/messages/batch") => {
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let default_account = authed_client.as_deref().unwrap_or("default");
+            let x_priority_high = is_high_priority_header(req.headers());
             let sample = (state.next_msg_seq.load(Ordering::Relaxed) & 63) == 0;
             let t0 = if sample { Some(Instant::now()) } else { None };
             let body_bytes = match req.into_body().collect().await {
@@ -534,6 +1083,7 @@ async fn handle_http(
                 }
             };
 
+            let check_optouts = !state.optouts.is_empty();
             let num_workers = state.workers.len();
             let mut per_worker: Vec<Vec<BatchMessage>> = (0..num_workers)
                 .map(|_| Vec::new())
@@ -553,23 +1103,55 @@ async fn handle_http(
                 if line.is_empty() {
                     continue;
                 }
-                let Some(msisdn_bytes) = extract_msisdn(line) else {
-                    continue;
-                };
-                let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
-                let msg_id = extract_json_str(line, b"\"id\"")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
-                        format!("msg-{seq}")
+                if rbm_payload::is_rich_payload(line) {
+                    let msg_id = extract_json_str(line, b"\"id\"")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                            format!("msg-{seq}")
+                        });
+                    let line_bytes = body_bytes.slice_ref(line);
+                    let Ok((msisdn, out_payload, meta, _high_prio)) =
+                        parse_rich_send(&line_bytes, &msg_id, default_account, &state.oltp)
+                    else {
+                        continue;
+                    };
+                    if check_optouts && state.optouts.is_opted_out(&msisdn) {
+                        state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let worker_idx = worker_id_for_msisdn(msisdn.as_bytes(), num_workers);
+                    per_worker[worker_idx].push(BatchMessage {
+                        msg_id,
+                        msisdn,
+                        payload: out_payload,
+                        meta: Some(meta),
                     });
-                let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
-                per_worker[worker_idx].push(BatchMessage {
-                    msg_id,
-                    msisdn,
-                    payload: body_bytes.slice_ref(line),
-                });
-                total_msgs += 1;
+                    total_msgs += 1;
+                } else {
+                    let Some(msisdn_bytes) = extract_msisdn(line) else {
+                        continue;
+                    };
+                    let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                    if check_optouts && state.optouts.is_opted_out(&msisdn) {
+                        state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let msg_id = extract_json_str(line, b"\"id\"")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                            format!("msg-{seq}")
+                        });
+                    let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
+                    per_worker[worker_idx].push(BatchMessage {
+                        msg_id,
+                        msisdn,
+                        payload: body_bytes.slice_ref(line),
+                        meta: None,
+                    });
+                    total_msgs += 1;
+                }
             }
 
             if total_msgs == 0 {
@@ -594,10 +1176,13 @@ async fn handle_http(
                     ));
                 }
                 let (tx, rx) = oneshot::channel();
-                if state.workers[worker_idx]
-                    .try_enqueue(WorkerCommand::SendBatch { items, wal_ack: tx })
-                    .is_err()
-                {
+                let cmd = WorkerCommand::SendBatch { items, wal_ack: tx };
+                let enqueue_res = if x_priority_high {
+                    state.workers[worker_idx].try_enqueue_high(cmd)
+                } else {
+                    state.workers[worker_idx].try_enqueue(cmd)
+                };
+                if enqueue_res.is_err() {
                     state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
                     return Ok(static_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -642,6 +1227,11 @@ async fn handle_http(
             } else {
                 None
             };
+            let resolved_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let x_priority_high = is_high_priority_header(req.headers());
             if let Some(idem_key) = req.headers().get("idempotency-key") {
                 if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
                     state
@@ -656,14 +1246,9 @@ async fn handle_http(
                 }
             }
 
-            let resolved_client = req
-                .headers()
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|k| state.oltp.resolve_client_by_api_key(k));
             let client_id_owned;
-            let client_id: &[u8] = if let Some(cid) = resolved_client {
-                client_id_owned = cid;
+            let client_id: &[u8] = if let Some(ref cid) = resolved_client {
+                client_id_owned = cid.clone();
                 client_id_owned.as_bytes()
             } else {
                 req.headers()
@@ -671,6 +1256,7 @@ async fn handle_http(
                     .map(|v| v.as_bytes())
                     .unwrap_or(b"default")
             };
+            let default_account = resolved_client.as_deref().unwrap_or("default").to_string();
             let allowed = LOCAL_LIMITER.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let limiter = opt.get_or_insert_with(|| {
@@ -698,22 +1284,52 @@ async fn handle_http(
                 }
             };
 
-            let msisdn_bytes = match extract_msisdn(&body_bytes) {
-                Some(m) => m,
-                None => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
-            let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
-            let msg_id = extract_json_str(&body_bytes, b"\"id\"")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("msg-{seq}"));
+            let (msg_id, msisdn, out_payload, meta, body_high_prio) =
+                if rbm_payload::is_rich_payload(&body_bytes) {
+                    let msg_id = extract_json_str(&body_bytes, b"\"id\"")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("msg-{seq}"));
+                    match parse_rich_send(&body_bytes, &msg_id, &default_account, &state.oltp) {
+                        Ok((msisdn, out_payload, meta, high_prio)) => {
+                            (msg_id, msisdn, out_payload, Some(meta), high_prio)
+                        }
+                        Err(err) => {
+                            let err_json = serde_json::json!({ "error": err }).to_string();
+                            return Ok(cors_response(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                "application/json",
+                                Bytes::from(err_json),
+                            ));
+                        }
+                    }
+                } else {
+                    let msisdn_bytes = match extract_msisdn(&body_bytes) {
+                        Some(m) => m,
+                        None => {
+                            return Ok(static_response(
+                                StatusCode::BAD_REQUEST,
+                                "application/json",
+                                BAD_REQUEST_BODY,
+                            ));
+                        }
+                    };
+                    let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                    let msg_id = extract_json_str(&body_bytes, b"\"id\"")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("msg-{seq}"));
+                    (msg_id, msisdn, body_bytes, None, false)
+                };
 
-            let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
+            if !state.optouts.is_empty() && state.optouts.is_opted_out(&msisdn) {
+                state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "application/json",
+                    OPTOUT_BLOCKED_BODY,
+                ));
+            }
+
+            let worker_idx = worker_id_for_msisdn(msisdn.as_bytes(), state.workers.len());
             if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
                 state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
@@ -726,11 +1342,17 @@ async fn handle_http(
             let cmd = WorkerCommand::SendMessage {
                 msg_id,
                 msisdn,
-                payload: body_bytes,
+                payload: out_payload,
+                meta,
                 wal_ack: tx,
             };
 
-            if state.workers[worker_idx].try_enqueue(cmd).is_err() {
+            let enqueue_res = if x_priority_high || body_high_prio {
+                state.workers[worker_idx].try_enqueue_high(cmd)
+            } else {
+                state.workers[worker_idx].try_enqueue(cmd)
+            };
+            if enqueue_res.is_err() {
                 state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -768,31 +1390,53 @@ async fn handle_http(
     }
 }
 
+/// Runs the HTTP/2 + HTTP/1.1 + WebSocket server until `shutdown` resolves.
+pub async fn serve_until<F>(
+    listener: TcpListener,
+    state: Arc<EngineState>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("HTTP edge server received shutdown signal; stopping accept loop");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, _peer) = accepted?;
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let state = Arc::clone(&state);
+
+                tokio::spawn(async move {
+                    let mut builder = auto::Builder::new(TokioExecutor::new());
+                    builder
+                        .http2()
+                        .max_concurrent_streams(4096)
+                        .initial_stream_window_size(1024 * 1024)
+                        .initial_connection_window_size(8 * 1024 * 1024);
+
+                    let svc = service_fn(move |req| handle_http(req, Arc::clone(&state)));
+                    if let Err(err) = builder
+                        .serve_connection_with_upgrades(io, svc)
+                        .await
+                    {
+                        tracing::debug!(error = %err, "engine HTTP connection closed");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs the HTTP/2 + HTTP/1.1 + WebSocket server on an already-bound [`TcpListener`].
 pub async fn serve(listener: TcpListener, state: Arc<EngineState>) -> anyhow::Result<()> {
-    loop {
-        let (stream, _peer) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
-        let state = Arc::clone(&state);
-
-        tokio::spawn(async move {
-            let mut builder = auto::Builder::new(TokioExecutor::new());
-            builder
-                .http2()
-                .max_concurrent_streams(4096)
-                .initial_stream_window_size(1024 * 1024)
-                .initial_connection_window_size(8 * 1024 * 1024);
-
-            let svc = service_fn(move |req| handle_http(req, Arc::clone(&state)));
-            if let Err(err) = builder
-                .serve_connection_with_upgrades(io, svc)
-                .await
-            {
-                tracing::debug!(error = %err, "engine HTTP connection closed");
-            }
-        });
-    }
+    serve_until(listener, state, std::future::pending::<()>()).await
 }
 
 /// Binds a TCP listener to `addr`.
@@ -860,6 +1504,11 @@ mod tests {
                 rcs_timeout: Duration::from_secs(30),
                 telemetry: None,
                 demo_bus: None,
+                optouts: None,
+                callback_dispatcher: None,
+                fallback_dispatcher: None,
+                billing: None,
+                wal_replay: false,
             },
             Arc::clone(&metrics),
         )

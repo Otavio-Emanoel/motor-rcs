@@ -11,6 +11,7 @@ use clap::Parser;
 use hdrhistogram::Histogram;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::{self, SendRequest};
+use hyper::header::HeaderValue;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
@@ -48,35 +49,119 @@ struct Args {
     /// Messages per HTTP/2 request (1 = POST /v1/messages, >1 = NDJSON POST /v1/messages/batch).
     #[arg(long, default_value_t = 1)]
     batch_size: usize,
+
+    /// Optional API key attached as x-api-key header on every request.
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// Request priority header (normal|high); attaches x-priority: high when "high".
+    #[arg(long, default_value = "normal")]
+    priority: String,
+
+    /// Send canonical rich card payloads instead of plain text.
+    #[arg(long, default_value_t = false)]
+    rich_card: bool,
+
+    /// Optional callback webhook URL embedded inside each message payload.
+    #[arg(long)]
+    webhook_url: Option<String>,
 }
 
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_message_json(
+    msisdn: &str,
+    text: &str,
+    rich_card: bool,
+    webhook_url: Option<&str>,
+    seq: u64,
+) -> String {
+    let webhook_suffix = match webhook_url {
+        Some(url) => format!(
+            r#","webhook":{{"url":"{}","headers":{{"X-Trace":"loadgen"}}}}"#,
+            escape_json_str(url)
+        ),
+        None => String::new(),
+    };
+
+    if rich_card {
+        let dial_number = if seq % 2 == 0 {
+            "08001234567"
+        } else {
+            "+5511999990000"
+        };
+        format!(
+            r#"{{"msisdn":"{msisdn}","card":{{"title":"Motor RCS Oferta","description":"Conheca nossos planos digitais com atendimento rapido.","media":{{"url":"https://cdn.example.invalid/banner.jpg","mime_type":"image/jpeg","height":"MEDIUM"}},"orientation":"VERTICAL","suggestions":[{{"type":"dial","text":"Ligar agora","phone_number":"{dial_number}"}},{{"type":"url","text":"Saiba mais","url":"https://example.invalid/oferta","open_in":"webview"}},{{"type":"copy","text":"Copiar cupom","copy_text":"RCS2026"}}]}}{webhook_suffix}}}"#
+        )
+    } else {
+        format!(r#"{{"msisdn":"{msisdn}","text":"{text}"{webhook_suffix}}}"#)
+    }
+}
+
+#[cfg(test)]
 fn build_payload_pool(count: usize, num_phones: usize) -> Vec<Bytes> {
+    build_payload_pool_with_options(count, num_phones, false, None)
+}
+
+fn build_payload_pool_with_options(
+    count: usize,
+    num_phones: usize,
+    rich_card: bool,
+    webhook_url: Option<&str>,
+) -> Vec<Bytes> {
     let phones = num_phones.max(1);
     (0..count)
         .map(|i| {
-            let s = format!(
-                r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Simulação 1M"}}"#,
-                i % phones
+            let msisdn = format!("+551199999{:04}", i % phones);
+            let s = format_message_json(
+                &msisdn,
+                "Motor RCS Simulação 1M",
+                rich_card,
+                webhook_url,
+                i as u64,
             );
             Bytes::from(s)
         })
         .collect()
 }
 
-fn build_batch_pool(count: usize, num_phones: usize, batch_size: usize) -> Vec<Bytes> {
+fn build_batch_pool_with_options(
+    count: usize,
+    num_phones: usize,
+    batch_size: usize,
+    rich_card: bool,
+    webhook_url: Option<&str>,
+) -> Vec<Bytes> {
     let phones = num_phones.max(1);
     let bs = batch_size.max(1);
     (0..count)
         .map(|b| {
-            let mut s = String::with_capacity(bs * 64);
+            let cap = if rich_card { bs * 512 } else { bs * 96 };
+            let mut s = String::with_capacity(cap);
             for j in 0..bs {
-                use std::fmt::Write;
                 let idx = (b * bs + j) % phones;
-                let _ = writeln!(
-                    s,
-                    r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Simulação 1M"}}"#,
-                    idx
-                );
+                let msisdn = format!("+551199999{:04}", idx);
+                s.push_str(&format_message_json(
+                    &msisdn,
+                    "Motor RCS Simulação 1M",
+                    rich_card,
+                    webhook_url,
+                    (b * bs + j) as u64,
+                ));
+                s.push('\n');
             }
             Bytes::from(s)
         })
@@ -107,15 +192,28 @@ struct WorkerStats {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let batch_size = args.batch_size.max(1);
+    let api_key = match args.api_key.as_deref() {
+        Some(k) => Some(HeaderValue::from_str(k)?),
+        None => None,
+    };
+    let is_high_priority = args.priority.eq_ignore_ascii_case("high");
+    let rich_card = args.rich_card;
+    let webhook_url = Arc::new(args.webhook_url.clone());
     let uri: &'static str = if batch_size > 1 {
         "/v1/messages/batch"
     } else {
         "/v1/messages"
     };
     let payloads = Arc::new(if batch_size > 1 {
-        build_batch_pool(512, args.num_phones, batch_size)
+        build_batch_pool_with_options(
+            512,
+            args.num_phones,
+            batch_size,
+            rich_card,
+            webhook_url.as_deref(),
+        )
     } else {
-        build_payload_pool(2048, args.num_phones)
+        build_payload_pool_with_options(2048, args.num_phones, rich_card, webhook_url.as_deref())
     });
 
     let total_tasks = args.connections * args.streams_per_conn;
@@ -150,6 +248,8 @@ async fn main() -> anyhow::Result<()> {
             let stop = Arc::clone(&stop);
             let seq_counter = Arc::clone(&seq_counter);
             let target = args.target;
+            let api_key = api_key.clone();
+            let webhook_url = Arc::clone(&webhook_url);
 
             handles.push(tokio::spawn(async move {
                 let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
@@ -171,22 +271,35 @@ async fn main() -> anyhow::Result<()> {
                     }
                     let payload = if args.num_phones > 2048 {
                         if batch_size > 1 {
-                            let mut s = String::with_capacity(batch_size * 64);
+                            let cap = if rich_card {
+                                batch_size * 512
+                            } else {
+                                batch_size * 96
+                            };
+                            let mut s = String::with_capacity(cap);
                             for j in 0..batch_size {
-                                use std::fmt::Write;
-                                let p = (seq + j as u64) % args.num_phones as u64;
-                                let _ = writeln!(
-                                    s,
-                                    r#"{{"msisdn":"+55119{:08}","text":"Motor RCS Conversacional"}}"#,
-                                    p
-                                );
+                                let cur_seq = seq + j as u64;
+                                let p = cur_seq % args.num_phones as u64;
+                                let msisdn = format!("+55119{:08}", p);
+                                s.push_str(&format_message_json(
+                                    &msisdn,
+                                    "Motor RCS Conversacional",
+                                    rich_card,
+                                    webhook_url.as_deref(),
+                                    cur_seq,
+                                ));
+                                s.push('\n');
                             }
                             Bytes::from(s)
                         } else {
                             let p = seq % args.num_phones as u64;
-                            Bytes::from(format!(
-                                r#"{{"msisdn":"+55119{:08}","text":"Motor RCS Conversacional"}}"#,
-                                p
+                            let msisdn = format!("+55119{:08}", p);
+                            Bytes::from(format_message_json(
+                                &msisdn,
+                                "Motor RCS Conversacional",
+                                rich_card,
+                                webhook_url.as_deref(),
+                                seq,
                             ))
                         }
                     } else {
@@ -212,12 +325,24 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
 
-                    let req = Request::builder()
+                    let mut req_builder = Request::builder()
                         .method(Method::POST)
                         .uri(uri)
-                        .header("content-type", if batch_size > 1 { "application/x-ndjson" } else { "application/json" })
-                        .body(Full::new(payload))
-                        .unwrap();
+                        .header(
+                            "content-type",
+                            if batch_size > 1 {
+                                "application/x-ndjson"
+                            } else {
+                                "application/json"
+                            },
+                        );
+                    if let Some(ref key) = api_key {
+                        req_builder = req_builder.header("x-api-key", key.clone());
+                    }
+                    if is_high_priority {
+                        req_builder = req_builder.header("x-priority", "high");
+                    }
+                    let req = req_builder.body(Full::new(payload)).unwrap();
 
                     let t0 = Instant::now();
                     let res = sender.send_request(req).await;
@@ -308,6 +433,38 @@ mod tests {
     fn payload_pool_builds_valid_json_with_msisdn() {
         let pool = build_payload_pool(8, 10);
         assert_eq!(pool.len(), 8);
-        assert!(std::str::from_utf8(&pool[0]).unwrap().contains("\"msisdn\":\"+5511999990000\""));
+        assert_eq!(
+            std::str::from_utf8(&pool[0]).unwrap(),
+            r#"{"msisdn":"+5511999990000","text":"Motor RCS Simulação 1M"}"#
+        );
+    }
+
+    #[test]
+    fn rich_card_payload_contains_card_and_suggestions() {
+        let pool = build_payload_pool_with_options(
+            2,
+            10,
+            true,
+            Some("http://127.0.0.1:9090/callback"),
+        );
+        let p0 = std::str::from_utf8(&pool[0]).unwrap();
+        let p1 = std::str::from_utf8(&pool[1]).unwrap();
+        for p in [p0, p1] {
+            assert!(p.contains("\"card\":{"), "missing card object: {p}");
+            assert!(p.contains("\"media\":{"), "missing media object: {p}");
+            assert!(p.contains("\"suggestions\":["), "missing suggestions: {p}");
+            assert!(p.contains("\"type\":\"dial\""), "missing dial suggestion: {p}");
+            assert!(p.contains("\"type\":\"url\""), "missing url suggestion: {p}");
+            assert!(p.contains("\"open_in\":\"webview\""), "missing webview: {p}");
+            assert!(p.contains("\"type\":\"copy\""), "missing copy suggestion: {p}");
+            assert!(
+                p.contains(r#""webhook":{"url":"http://127.0.0.1:9090/callback","headers":{"X-Trace":"loadgen"}}"#),
+                "missing webhook field: {p}"
+            );
+            assert_eq!(p.matches('{').count(), p.matches('}').count(), "unbalanced braces: {p}");
+            assert_eq!(p.matches('[').count(), p.matches(']').count(), "unbalanced brackets: {p}");
+        }
+        assert!(p0.contains("\"phone_number\":\"08001234567\""));
+        assert!(p1.contains("\"phone_number\":\"+5511999990000\""));
     }
 }
