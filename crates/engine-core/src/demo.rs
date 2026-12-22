@@ -28,6 +28,12 @@ impl DemoEventBus {
         self.tx.subscribe()
     }
 
+    /// Returns `true` when at least one WebSocket subscriber is attached.
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
+    }
+
     /// Emits an event if `msg_id` is a demo message (`demo-...`) or a virtual phone MSISDN.
     #[inline]
     pub fn emit_if_demo(

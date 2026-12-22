@@ -9,6 +9,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use tokio::sync::watch;
 
 /// Magic header identifying each compressed WAL block on disk.
@@ -81,7 +82,7 @@ impl SharedStats {
 }
 
 enum WalCommand {
-    Record { seq: u64, data: Vec<u8> },
+    Record { seq: u64, data: Bytes },
     Flush { seq: u64 },
     Shutdown,
 }
@@ -149,6 +150,12 @@ impl WalWriter {
     /// Enqueues a record into the WAL pipeline without waiting for disk persistence.
     /// Returns the sequence number that can be passed to [`WalWriter::wait_committed`].
     pub fn enqueue(&self, record: &[u8]) -> io::Result<u64> {
+        self.enqueue_bytes(Bytes::copy_from_slice(record))
+    }
+
+    /// Zero-copy enqueue of an already-allocated [`Bytes`] record (avoids `Vec<u8>` alloc per msg).
+    #[inline]
+    pub fn enqueue_bytes(&self, data: Bytes) -> io::Result<u64> {
         if self.io_error.load(Ordering::Acquire) {
             return Err(io::Error::other(
                 "WAL background writer encountered an I/O error",
@@ -156,10 +163,7 @@ impl WalWriter {
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         self.tx
-            .send(WalCommand::Record {
-                seq,
-                data: record.to_vec(),
-            })
+            .send(WalCommand::Record { seq, data })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WAL writer thread exited"))?;
         Ok(seq)
     }

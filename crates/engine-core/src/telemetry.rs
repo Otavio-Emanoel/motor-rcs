@@ -79,6 +79,12 @@ impl TelemetryCollector {
         collector
     }
 
+    /// Returns `true` when an async ClickHouse flusher is configured.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
+    }
+
     /// Emits an event without blocking. Drops the event if the buffer is full.
     #[inline]
     pub fn emit(&self, ev: TelemetryEvent) {

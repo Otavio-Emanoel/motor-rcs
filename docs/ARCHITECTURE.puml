@@ -1,0 +1,71 @@
+@startuml
+title Motor RCS/SMS - Fluxo Atual
+
+skinparam shadowing false
+skinparam roundcorner 8
+
+start
+
+:1. Cliente envia mensagem
+POST /v1/messages ou /v1/messages/batch;
+
+:2. Edge valida a requisicao
+- Idempotency-Key sem duplicar
+- Rate Limit por cliente
+- Cache OLTP em RAM via DashMap;
+
+if (Worker cheio - 16.384 msgs?) then (sim)
+  :Retorna 503 Backpressure
+  para proteger a RAM;
+  stop
+else (nao)
+  :3. Roteia pelo MSISDN via xxh3_64
+  para o Worker dono do numero;
+endif
+
+:4. Worker grava no WAL em disco
+LZ4 + fdatasync em lote;
+
+:5. Responde 202 Accepted ao cliente;
+
+:6. Envia via HTTP/2 para o Google RBM
+ou rbm-mock nos testes;
+
+if (RBM aceitou?) then (sim)
+  :7. Inicia timer no TimingWheel
+  aguardando confirmacao RCS;
+else (nao - 422 ou erro apos DLQ)
+  :7b. Fallback automatico para SMS
+  envia via SMPP 3.4 para o SMSC;
+  :SMS entregue - DLR
+  e remove msg da RAM;
+  stop
+endif
+
+:8. Callback chega em POST /v1/webhooks/rbm
+valida assinatura HMAC-SHA512;
+
+if (Evento e DELIVERED?) then (sim)
+  :Cancela timer do SMS
+  marca entregue RCS e libera da RAM
+  salva hash no Bloom recent_delivered;
+else (nao)
+  if (Evento e READ?) then (sim)
+    :Se RCS valido, conta leitura
+    se pos-SMS, descarta como tardio;
+  else (USER_MESSAGE)
+    :Abre ou renova janela conversacional 24h
+    HashMap compacto separado da fila de envio;
+  endif
+endif
+
+note right
+  Fora do hot path (assincrono):
+  - Postgres 16: atualiza cache RAM a cada 10s
+  - ClickHouse: grava eventos em lote
+  - GET /metrics e WebSocket /ws
+end note
+
+stop
+
+@enduml

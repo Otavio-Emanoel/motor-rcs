@@ -44,6 +44,10 @@ struct Args {
     /// Number of distinct MSISDN phone numbers in the payload pool.
     #[arg(long, default_value_t = 10000)]
     num_phones: usize,
+
+    /// Messages per HTTP/2 request (1 = POST /v1/messages, >1 = NDJSON POST /v1/messages/batch).
+    #[arg(long, default_value_t = 1)]
+    batch_size: usize,
 }
 
 fn build_payload_pool(count: usize, num_phones: usize) -> Vec<Bytes> {
@@ -54,6 +58,26 @@ fn build_payload_pool(count: usize, num_phones: usize) -> Vec<Bytes> {
                 r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Simulação 1M"}}"#,
                 i % phones
             );
+            Bytes::from(s)
+        })
+        .collect()
+}
+
+fn build_batch_pool(count: usize, num_phones: usize, batch_size: usize) -> Vec<Bytes> {
+    let phones = num_phones.max(1);
+    let bs = batch_size.max(1);
+    (0..count)
+        .map(|b| {
+            let mut s = String::with_capacity(bs * 64);
+            for j in 0..bs {
+                use std::fmt::Write;
+                let idx = (b * bs + j) % phones;
+                let _ = writeln!(
+                    s,
+                    r#"{{"msisdn":"+551199999{:04}","text":"Motor RCS Simulação 1M"}}"#,
+                    idx
+                );
+            }
             Bytes::from(s)
         })
         .collect()
@@ -82,7 +106,17 @@ struct WorkerStats {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let payloads = Arc::new(build_payload_pool(2048, args.num_phones));
+    let batch_size = args.batch_size.max(1);
+    let uri: &'static str = if batch_size > 1 {
+        "/v1/messages/batch"
+    } else {
+        "/v1/messages"
+    };
+    let payloads = Arc::new(if batch_size > 1 {
+        build_batch_pool(512, args.num_phones, batch_size)
+    } else {
+        build_payload_pool(2048, args.num_phones)
+    });
 
     let total_tasks = args.connections * args.streams_per_conn;
     let pacing_interval = if args.target_tps > 0 {
@@ -94,8 +128,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     println!(
-        "Starting loadgen -> {} | conns={} streams/conn={} (total_in_flight={}) warmup={}s duration={}s target_tps={}",
-        args.target, args.connections, args.streams_per_conn, total_tasks, args.warmup_secs, args.duration_secs, args.target_tps
+        "Starting loadgen -> {} | uri={} batch={} conns={} streams/conn={} (total_in_flight={}) warmup={}s duration={}s target_tps={}",
+        args.target, uri, batch_size, args.connections, args.streams_per_conn, total_tasks, args.warmup_secs, args.duration_secs, args.target_tps
     );
 
     let mut senders = Vec::with_capacity(args.connections);
@@ -130,12 +164,34 @@ async fn main() -> anyhow::Result<()> {
                     }
 
                     local_idx = local_idx.wrapping_add(1);
-                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    let seq = seq_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
                     if args.total_messages > 0 && seq >= args.total_messages {
                         stop.store(true, Ordering::Release);
                         break;
                     }
-                    let payload = payloads[local_idx % payloads.len()].clone();
+                    let payload = if args.num_phones > 2048 {
+                        if batch_size > 1 {
+                            let mut s = String::with_capacity(batch_size * 64);
+                            for j in 0..batch_size {
+                                use std::fmt::Write;
+                                let p = (seq + j as u64) % args.num_phones as u64;
+                                let _ = writeln!(
+                                    s,
+                                    r#"{{"msisdn":"+55119{:08}","text":"Motor RCS Conversacional"}}"#,
+                                    p
+                                );
+                            }
+                            Bytes::from(s)
+                        } else {
+                            let p = seq % args.num_phones as u64;
+                            Bytes::from(format!(
+                                r#"{{"msisdn":"+55119{:08}","text":"Motor RCS Conversacional"}}"#,
+                                p
+                            ))
+                        }
+                    } else {
+                        payloads[local_idx % payloads.len()].clone()
+                    };
 
                     if sender.ready().await.is_err() {
                         match connect_h2(target).await {
@@ -158,8 +214,8 @@ async fn main() -> anyhow::Result<()> {
 
                     let req = Request::builder()
                         .method(Method::POST)
-                        .uri("/v1/messages")
-                        .header("content-type", "application/json")
+                        .uri(uri)
+                        .header("content-type", if batch_size > 1 { "application/x-ndjson" } else { "application/json" })
                         .body(Full::new(payload))
                         .unwrap();
 
@@ -179,16 +235,16 @@ async fn main() -> anyhow::Result<()> {
                             let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
                             if is_rec {
                                 if status == StatusCode::ACCEPTED {
-                                    ok_count += 1;
+                                    ok_count += batch_size as u64;
                                     let _ = hist.record(us);
                                 } else {
-                                    err_count += 1;
+                                    err_count += batch_size as u64;
                                 }
                             }
                         }
                         Err(_) => {
                             if is_rec {
-                                err_count += 1;
+                                err_count += batch_size as u64;
                             }
                         }
                     }

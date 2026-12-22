@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -50,6 +50,9 @@ pub struct ChaosConfig {
     pub webhook_target: Option<String>,
     pub hmac_secret: String,
     pub send_read_receipt: bool,
+    pub read_rate: f64,
+    pub reply_rate: f64,
+    pub multi_reply_rate: f64,
 }
 
 impl Default for ChaosConfig {
@@ -64,6 +67,9 @@ impl Default for ChaosConfig {
             webhook_target: None,
             hmac_secret: "motor-rcs-rbm-secret".to_string(),
             send_read_receipt: false,
+            read_rate: 0.0,
+            reply_rate: 0.0,
+            multi_reply_rate: 0.0,
         }
     }
 }
@@ -74,8 +80,11 @@ pub struct MockState {
     pub injected_errors: AtomicU64,
     pub webhooks_sent: AtomicU64,
     pub numbers: RwLock<HashMap<String, NumberCapability>>,
-    pub chaos: RwLock<ChaosConfig>,
-    webhook_pool: Mutex<Vec<Option<SendRequest<Full<Bytes>>>>>,
+    has_custom_numbers: AtomicBool,
+    pub chaos: RwLock<Arc<ChaosConfig>>,
+    hmac_template: RwLock<(String, HmacSha512)>,
+    resolved_webhook: RwLock<Option<(String, SocketAddr)>>,
+    webhook_pool: Vec<Mutex<Option<SendRequest<Full<Bytes>>>>>,
     rng_counter: AtomicU64,
 }
 
@@ -83,21 +92,57 @@ impl MockState {
     pub fn new(chaos: ChaosConfig) -> Self {
         let mut pool = Vec::with_capacity(8);
         for _ in 0..8 {
-            pool.push(None);
+            pool.push(Mutex::new(None));
         }
+        let tmpl = HmacSha512::new_from_slice(chaos.hmac_secret.as_bytes())
+            .expect("HMAC accepts any key size");
+        let secret_copy = chaos.hmac_secret.clone();
         Self {
             accepted_requests: AtomicU64::new(0),
             injected_errors: AtomicU64::new(0),
             webhooks_sent: AtomicU64::new(0),
             numbers: RwLock::new(HashMap::new()),
-            chaos: RwLock::new(chaos),
-            webhook_pool: Mutex::new(pool),
+            has_custom_numbers: AtomicBool::new(false),
+            chaos: RwLock::new(Arc::new(chaos)),
+            hmac_template: RwLock::new((secret_copy, tmpl)),
+            resolved_webhook: RwLock::new(None),
+            webhook_pool: pool,
             rng_counter: AtomicU64::new(1),
         }
     }
 
+    fn sign_with_cache(&self, secret: &str, payload: &[u8]) -> String {
+        let mut mac = {
+            let guard = self.hmac_template.read().unwrap();
+            if guard.0 == secret {
+                guard.1.clone()
+            } else {
+                drop(guard);
+                let fresh = HmacSha512::new_from_slice(secret.as_bytes())
+                    .expect("HMAC accepts any key size");
+                *self.hmac_template.write().unwrap() = (secret.to_string(), fresh.clone());
+                fresh
+            }
+        };
+        mac.update(payload);
+        let result = mac.finalize().into_bytes();
+        hex_encode_64(&result)
+    }
+
     pub fn set_number(&self, msisdn: impl Into<String>, cap: NumberCapability) {
         self.numbers.write().unwrap().insert(msisdn.into(), cap);
+        self.has_custom_numbers.store(true, Ordering::Release);
+    }
+
+    async fn resolve_webhook_target(&self, target_str: &str) -> Option<SocketAddr> {
+        if let Some((cached_str, addr)) = self.resolved_webhook.read().unwrap().as_ref() {
+            if cached_str == target_str {
+                return Some(*addr);
+            }
+        }
+        let addr = tokio::net::lookup_host(target_str).await.ok()?.next()?;
+        *self.resolved_webhook.write().unwrap() = Some((target_str.to_string(), addr));
+        Some(addr)
     }
 
     fn next_unit_f64(&self) -> f64 {
@@ -110,17 +155,24 @@ impl MockState {
     }
 }
 
+#[inline]
+fn hex_encode_64(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    // SAFETY: `HEX` contains strictly ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
 /// Computes lowercase hex-encoded HMAC-SHA512 signature for `payload`.
 pub fn sign_hmac_sha512(secret: &[u8], payload: &[u8]) -> String {
     let mut mac = HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size");
     mac.update(payload);
     let result = mac.finalize().into_bytes();
-    let mut hex = String::with_capacity(result.len() * 2);
-    for b in result {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    hex_encode_64(&result)
 }
 
 fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
@@ -142,37 +194,33 @@ fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
 
 async fn dispatch_webhook(
     state: Arc<MockState>,
-    target_str: String,
-    secret: String,
-    msg_id: String,
-    msisdn: String,
+    target_str: &str,
+    secret: &str,
+    msg_id: &str,
+    msisdn: &str,
     event_type: &'static str,
 ) {
-    let target: SocketAddr = match tokio::net::lookup_host(&target_str).await {
-        Ok(mut addrs) => match addrs.next() {
-            Some(a) => a,
-            None => return,
-        },
-        Err(_) => return,
+    let Some(target) = state.resolve_webhook_target(target_str).await else {
+        return;
     };
     let body_bytes = Bytes::from(format!(
         r#"{{"messageId":"{msg_id}","msisdn":"{msisdn}","eventType":"{event_type}"}}"#
     ));
-    let sig = sign_hmac_sha512(secret.as_bytes(), &body_bytes);
+    let sig = state.sign_with_cache(secret, &body_bytes);
 
-    let slot_idx = (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % 8;
+    let slot_idx = (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % state.webhook_pool.len();
     let mut sender = {
-        let mut pool = state.webhook_pool.lock().await;
-        let need_conn = match pool[slot_idx].as_ref() {
+        let mut slot = state.webhook_pool[slot_idx].lock().await;
+        let need_conn = match slot.as_ref() {
             Some(s) => s.is_closed(),
             None => true,
         };
         if need_conn {
             if let Ok(s) = connect_h2(target).await {
-                pool[slot_idx] = Some(s);
+                *slot = Some(s);
             }
         }
-        match pool[slot_idx].as_ref() {
+        match slot.as_ref() {
             Some(s) => s.clone(),
             None => return,
         }
@@ -180,8 +228,8 @@ async fn dispatch_webhook(
 
     if sender.ready().await.is_err() {
         if let Ok(fresh) = connect_h2(target).await {
-            let mut pool = state.webhook_pool.lock().await;
-            pool[slot_idx] = Some(fresh.clone());
+            let mut slot = state.webhook_pool[slot_idx].lock().await;
+            *slot = Some(fresh.clone());
             sender = fresh;
             if sender.ready().await.is_err() {
                 return;
@@ -284,7 +332,7 @@ async fn handle_request(
                 Err(_) => Bytes::new(),
             };
 
-            let chaos = state.chaos.read().unwrap().clone();
+            let chaos = Arc::clone(&*state.chaos.read().unwrap());
             if chaos.artificial_latency_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(chaos.artificial_latency_ms)).await;
             }
@@ -314,13 +362,17 @@ async fn handle_request(
                 .or_else(|| extract_json_str(&body_bytes, b"\"id\"").map(|s| s.to_string()))
                 .unwrap_or_else(|| "msg-0".to_string());
 
-            let cap = state
-                .numbers
-                .read()
-                .unwrap()
-                .get(&msisdn)
-                .copied()
-                .unwrap_or(NumberCapability::RcsActive);
+            let cap = if state.has_custom_numbers.load(Ordering::Acquire) {
+                state
+                    .numbers
+                    .read()
+                    .unwrap()
+                    .get(&msisdn)
+                    .copied()
+                    .unwrap_or(NumberCapability::RcsActive)
+            } else {
+                NumberCapability::RcsActive
+            };
 
             if cap == NumberCapability::NoRcs {
                 state.injected_errors.fetch_add(1, Ordering::Relaxed);
@@ -333,39 +385,94 @@ async fn handle_request(
 
             state.accepted_requests.fetch_add(1, Ordering::Relaxed);
 
-            if let Some(target) = chaos.webhook_target {
+            if let Some(ref target) = chaos.webhook_target {
                 let ack_roll = state.next_unit_f64();
                 let is_offline = cap == NumberCapability::OfflineTimeout;
 
                 if !is_offline && ack_roll >= chaos.drop_ack_rate {
                     let is_late = ack_roll < chaos.drop_ack_rate + chaos.late_ack_rate;
-                    let delay_ms = if is_late { chaos.late_ack_delay_ms } else { 1 };
+                    let delay_ms = if is_late { chaos.late_ack_delay_ms } else { 0 };
                     let st = Arc::clone(&state);
-                    let secret = chaos.hmac_secret.clone();
-                    let send_read = chaos.send_read_receipt;
+                    let chaos_ref = Arc::clone(&chaos);
+                    let target_ref = target.clone();
+                    let send_read = if chaos.send_read_receipt {
+                        true
+                    } else if chaos.read_rate > 0.0 {
+                        state.next_unit_f64() < chaos.read_rate
+                    } else {
+                        false
+                    };
+                    let reply_roll = if chaos.reply_rate > 0.0 || chaos.multi_reply_rate > 0.0 {
+                        state.next_unit_f64()
+                    } else {
+                        1.0
+                    };
+                    let send_reply = reply_roll < chaos.reply_rate;
+                    let send_multi_reply = reply_roll < chaos.multi_reply_rate;
 
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                         dispatch_webhook(
                             Arc::clone(&st),
-                            target.clone(),
-                            secret.clone(),
-                            msg_id.clone(),
-                            msisdn.clone(),
+                            &target_ref,
+                            &chaos_ref.hmac_secret,
+                            &msg_id,
+                            &msisdn,
                             "DELIVERED",
                         )
                         .await;
                         if send_read && !is_late {
-                            dispatch_webhook(st, target, secret, msg_id, msisdn, "READ").await;
+                            dispatch_webhook(
+                                Arc::clone(&st),
+                                &target_ref,
+                                &chaos_ref.hmac_secret,
+                                &msg_id,
+                                &msisdn,
+                                "READ",
+                            )
+                            .await;
+                        }
+                        if send_reply && !is_late {
+                            dispatch_webhook(
+                                Arc::clone(&st),
+                                &target_ref,
+                                &chaos_ref.hmac_secret,
+                                &msg_id,
+                                &msisdn,
+                                "USER_MESSAGE",
+                            )
+                            .await;
+                            if send_multi_reply {
+                                dispatch_webhook(
+                                    st,
+                                    &target_ref,
+                                    &chaos_ref.hmac_secret,
+                                    &msg_id,
+                                    &msisdn,
+                                    "USER_MESSAGE",
+                                )
+                                .await;
+                            }
                         }
                     });
                 } else if is_offline && chaos.late_ack_rate > 0.0 && ack_roll < chaos.late_ack_rate {
                     let st = Arc::clone(&state);
-                    let secret = chaos.hmac_secret.clone();
+                    let chaos_ref = Arc::clone(&chaos);
+                    let target_ref = target.clone();
                     let delay_ms = chaos.late_ack_delay_ms;
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        dispatch_webhook(st, target, secret, msg_id, msisdn, "DELIVERED").await;
+                        dispatch_webhook(
+                            st,
+                            &target_ref,
+                            &chaos_ref.hmac_secret,
+                            &msg_id,
+                            &msisdn,
+                            "DELIVERED",
+                        )
+                        .await;
                     });
                 }
             }

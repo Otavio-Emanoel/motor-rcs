@@ -108,8 +108,8 @@ async fn main() -> anyhow::Result<()> {
             ring_capacity: args.ring_capacity,
             wal_dir: args.wal_dir.clone(),
             wal_config: WalConfig {
-                block_size: 64 * 1024,
-                max_batch_records: 500,
+                block_size: 256 * 1024,
+                max_batch_records: 4000,
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: args.wal_sync,
             },

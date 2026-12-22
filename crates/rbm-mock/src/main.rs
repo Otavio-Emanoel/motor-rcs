@@ -34,6 +34,18 @@ struct Args {
 
     #[arg(long, default_value_t = 500)]
     late_ack_delay_ms: u64,
+
+    /// Fraction of delivered messages emitting a READ webhook (0.0..=1.0).
+    #[arg(long, default_value_t = 0.0)]
+    read_rate: f64,
+
+    /// Fraction of delivered messages emitting a customer USER_MESSAGE reply (0.0..=1.0).
+    #[arg(long, default_value_t = 0.0)]
+    reply_rate: f64,
+
+    /// Fraction of delivered messages emitting a second USER_MESSAGE turn (0.0..=1.0).
+    #[arg(long, default_value_t = 0.0)]
+    multi_reply_rate: f64,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -56,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
         webhook_target: args.webhook_target.clone(),
         hmac_secret: args.hmac_secret,
         send_read_receipt: false,
+        read_rate: args.read_rate,
+        reply_rate: args.reply_rate,
+        multi_reply_rate: args.multi_reply_rate,
     }));
 
     tracing::info!(addr = %local, webhook_target = ?args.webhook_target, "rbm-mock HTTP/2 server listening");

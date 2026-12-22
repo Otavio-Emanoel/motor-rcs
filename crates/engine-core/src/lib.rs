@@ -36,12 +36,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
-use crate::fsm::verify_hmac_sha512;
+use crate::fsm::{make_hmac_template, verify_hmac_sha512_with_template};
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::oltp::OltpCache;
 use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
-use crate::worker::{EngineMetrics, RbmWebhookEvent, WorkerCommand, WorkerHandle};
+use crate::worker::{BatchMessage, EngineMetrics, RbmWebhookEvent, WorkerCommand, WorkerHandle};
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
 static WEBHOOK_OK_BODY: &[u8] = br#"{"status":"OK"}"#;
@@ -72,7 +72,9 @@ pub struct EngineState {
     pub clickhouse_password: String,
     pub rate_limit_burst: f64,
     pub rate_limit_tps: f64,
+    pub max_inflight_per_worker: u64,
     pub hmac_secret: Vec<u8>,
+    pub hmac_template: hmac::Hmac<sha2::Sha512>,
     pub next_msg_seq: AtomicU64,
 }
 
@@ -127,6 +129,8 @@ impl EngineState {
             clickhouse_password,
             rate_limit_burst: 500_000.0,
             rate_limit_tps: 500_000.0,
+            max_inflight_per_worker: 16_384,
+            hmac_template: make_hmac_template(hmac_secret.as_bytes()),
             hmac_secret: hmac_secret.into_bytes(),
             next_msg_seq: AtomicU64::new(1),
         }
@@ -277,12 +281,24 @@ async fn handle_http(
         }
         (&Method::GET, "/health") => Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY)),
         (&Method::GET, "/metrics") => {
+            let cbq = state.metrics.callback_queue.snapshot();
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"rss_mb":{:.2}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
                 state.metrics.read_rcs.load(Ordering::Relaxed),
+                state.metrics.inbound_mo.load(Ordering::Relaxed),
+                state.metrics.conversation_sessions_opened.load(Ordering::Relaxed),
+                state.metrics.conversation_multi_turn.load(Ordering::Relaxed),
+                state.metrics.conversation_active.load(Ordering::Relaxed),
+                cbq.samples,
+                cbq.avg_ms,
+                cbq.p50_ms,
+                cbq.p95_ms,
+                cbq.p99_ms,
+                cbq.p999_ms,
+                cbq.max_ms,
                 state.metrics.fallback_sms.load(Ordering::Relaxed),
                 state.metrics.sent_sms.load(Ordering::Relaxed),
                 state.metrics.delivered_sms.load(Ordering::Relaxed),
@@ -344,6 +360,14 @@ async fn handle_http(
             let msg_id = format!("demo-{seq}");
 
             let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
+            if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
+                state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    OVERLOADED_BODY,
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             let cmd = WorkerCommand::SendMessage {
                 msg_id: msg_id.clone(),
@@ -393,6 +417,7 @@ async fn handle_http(
             let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook {
                 msg_id,
                 event: RbmWebhookEvent::Read,
+                enqueued_at: Instant::now(),
             });
             Ok(static_response(
                 StatusCode::OK,
@@ -446,7 +471,7 @@ async fn handle_http(
                 }
             };
 
-            if !verify_hmac_sha512(&state.hmac_secret, &body_bytes, &sig) {
+            if !verify_hmac_sha512_with_template(&state.hmac_template, &body_bytes, &sig) {
                 state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::UNAUTHORIZED,
@@ -462,24 +487,161 @@ async fn handle_http(
                     BAD_REQUEST_BODY,
                 ));
             };
+            let msisdn_hash = xxhash_rust::xxh3::xxh3_64(msisdn);
+            let worker_idx = (msisdn_hash as usize) % state.workers.len();
+            let event_str = extract_json_str(&body_bytes, b"\"eventType\"");
+            if event_str == Some("USER_MESSAGE") {
+                let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::UserMessage {
+                    msisdn_hash,
+                    enqueued_at: Instant::now(),
+                });
+                return Ok(static_response(
+                    StatusCode::OK,
+                    "application/json",
+                    WEBHOOK_OK_BODY,
+                ));
+            }
             let msg_id = extract_json_str(&body_bytes, b"\"messageId\"")
                 .unwrap_or("unknown")
                 .to_string();
-            let event = match extract_json_str(&body_bytes, b"\"eventType\"") {
+            let event = match event_str {
                 Some("READ") => RbmWebhookEvent::Read,
                 _ => RbmWebhookEvent::Delivered,
             };
 
-            let worker_idx = worker_id_for_msisdn(msisdn, state.workers.len());
-            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook { msg_id, event });
+            let _ = state.workers[worker_idx].try_enqueue(WorkerCommand::RbmWebhook {
+                msg_id,
+                event,
+                enqueued_at: Instant::now(),
+            });
             Ok(static_response(
                 StatusCode::OK,
                 "application/json",
                 WEBHOOK_OK_BODY,
             ))
         }
+        (&Method::POST, "/v1/messages/batch") => {
+            let sample = (state.next_msg_seq.load(Ordering::Relaxed) & 63) == 0;
+            let t0 = if sample { Some(Instant::now()) } else { None };
+            let body_bytes = match req.into_body().collect().await {
+                Ok(collected) => collected.to_bytes(),
+                Err(_) => {
+                    return Ok(static_response(
+                        StatusCode::BAD_REQUEST,
+                        "application/json",
+                        BAD_REQUEST_BODY,
+                    ));
+                }
+            };
+
+            let num_workers = state.workers.len();
+            let mut per_worker: Vec<Vec<BatchMessage>> = (0..num_workers)
+                .map(|_| Vec::new())
+                .collect();
+            let mut total_msgs = 0usize;
+
+            for raw_line in body_bytes.split(|&b| b == b'\n') {
+                let mut start = 0usize;
+                let mut end = raw_line.len();
+                while start < end && matches!(raw_line[start], b' ' | b'\t' | b'\r') {
+                    start += 1;
+                }
+                while end > start && matches!(raw_line[end - 1], b' ' | b'\t' | b'\r') {
+                    end -= 1;
+                }
+                let line = &raw_line[start..end];
+                if line.is_empty() {
+                    continue;
+                }
+                let Some(msisdn_bytes) = extract_msisdn(line) else {
+                    continue;
+                };
+                let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                let msg_id = extract_json_str(line, b"\"id\"")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                        format!("msg-{seq}")
+                    });
+                let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
+                per_worker[worker_idx].push(BatchMessage {
+                    msg_id,
+                    msisdn,
+                    payload: body_bytes.slice_ref(line),
+                });
+                total_msgs += 1;
+            }
+
+            if total_msgs == 0 {
+                return Ok(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ));
+            }
+
+            let mut acks = Vec::with_capacity(num_workers);
+            for (worker_idx, items) in per_worker.into_iter().enumerate() {
+                if items.is_empty() {
+                    continue;
+                }
+                if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
+                    state.metrics.ring_full.fetch_add(items.len() as u64, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "application/json",
+                        OVERLOADED_BODY,
+                    ));
+                }
+                let (tx, rx) = oneshot::channel();
+                if state.workers[worker_idx]
+                    .try_enqueue(WorkerCommand::SendBatch { items, wal_ack: tx })
+                    .is_err()
+                {
+                    state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "application/json",
+                        OVERLOADED_BODY,
+                    ));
+                }
+                acks.push(rx);
+            }
+
+            let mut all_ok = true;
+            for rx in acks {
+                if !matches!(rx.await, Ok(Ok(()))) {
+                    all_ok = false;
+                }
+            }
+
+            if all_ok {
+                if let Some(start) = t0 {
+                    let us = start.elapsed().as_micros().clamp(1, 60_000_000) as u64;
+                    if let Ok(mut h) = state.latency_hist.try_lock() {
+                        let _ = h.record(us);
+                    }
+                }
+                Ok(static_response(
+                    StatusCode::ACCEPTED,
+                    "application/json",
+                    ACCEPTED_BODY,
+                ))
+            } else {
+                Ok(static_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    WAL_ERR_BODY,
+                ))
+            }
+        }
         (&Method::POST, "/v1/messages") => {
-            let t0 = Instant::now();
+            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+            let t0 = if (seq & 63) == 0 {
+                Some(Instant::now())
+            } else {
+                None
+            };
             if let Some(idem_key) = req.headers().get("idempotency-key") {
                 if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
                     state
@@ -549,12 +711,17 @@ async fn handle_http(
             let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
             let msg_id = extract_json_str(&body_bytes, b"\"id\"")
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
-                    format!("msg-{seq}")
-                });
+                .unwrap_or_else(|| format!("msg-{seq}"));
 
             let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
+            if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
+                state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    OVERLOADED_BODY,
+                ));
+            }
             let (tx, rx) = oneshot::channel();
             let cmd = WorkerCommand::SendMessage {
                 msg_id,
@@ -574,9 +741,11 @@ async fn handle_http(
 
             match rx.await {
                 Ok(Ok(())) => {
-                    let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
-                    if let Ok(mut h) = state.latency_hist.try_lock() {
-                        let _ = h.record(us);
+                    if let Some(start) = t0 {
+                        let us = start.elapsed().as_micros().clamp(1, 60_000_000) as u64;
+                        if let Ok(mut h) = state.latency_hist.try_lock() {
+                            let _ = h.record(us);
+                        }
                     }
                     Ok(static_response(
                         StatusCode::ACCEPTED,

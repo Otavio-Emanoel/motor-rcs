@@ -128,28 +128,46 @@ impl MessageEntry {
     }
 }
 
-/// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) against raw body bytes
-/// in constant time before any JSON decoding occurs.
-pub fn verify_hmac_sha512(secret: &[u8], body: &[u8], signature_hex: &str) -> bool {
-    let sig_bytes = match hex_decode(signature_hex.trim()) {
-        Some(b) => b,
-        None => return false,
+/// Builds a reusable pre-keyed HMAC-SHA512 state to avoid recomputing ipad/opad per webhook.
+#[inline]
+pub fn make_hmac_template(secret: &[u8]) -> HmacSha512 {
+    HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size")
+}
+
+/// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) using a pre-keyed HMAC template
+/// in constant time (stack-allocated, zero heap alloc).
+#[inline]
+pub fn verify_hmac_sha512_with_template(
+    template: &HmacSha512,
+    body: &[u8],
+    signature_hex: &str,
+) -> bool {
+    let Some(sig_bytes) = hex_decode_64(signature_hex.trim()) else {
+        return false;
     };
-    let mut mac = HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size");
+    let mut mac = template.clone();
     mac.update(body);
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+/// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) against raw body bytes
+/// in constant time before any JSON decoding occurs (stack-allocated, zero heap alloc).
+pub fn verify_hmac_sha512(secret: &[u8], body: &[u8], signature_hex: &str) -> bool {
+    let template = make_hmac_template(secret);
+    verify_hmac_sha512_with_template(&template, body, signature_hex)
+}
+
+#[inline]
+fn hex_decode_64(hex: &str) -> Option<[u8; 64]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 128 {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for i in (0..bytes.len()).step_by(2) {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
-        out.push((hi << 4) | lo);
+    let mut out = [0u8; 64];
+    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        *dst = (hi << 4) | lo;
     }
     Some(out)
 }
