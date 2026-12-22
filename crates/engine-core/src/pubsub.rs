@@ -80,8 +80,23 @@ pub fn is_pubsub_envelope(raw: &[u8]) -> bool {
 }
 
 /// Parses an RBM webhook payload delivered either as a Pub/Sub push envelope
-/// or as a direct JSON webhook object.
+/// or as a direct JSON webhook object. Uses a zero-alloc stack-buffer fast path
+/// for common unescaped Pub/Sub events and plain-text messages.
 pub fn parse_rbm_webhook(raw: &[u8]) -> Result<ParsedRbmEvent, WebhookParseError> {
+    if let Some(data_b64) = extract_raw_json_str(raw, br#""data""#) {
+        if !contains_subslice(data_b64, b"\\") && contains_subslice(raw, br#""message""#) {
+            let mut stack_buf = [0u8; 512];
+            if data_b64.len() <= 680 {
+                if let Ok(n) = BASE64_STANDARD.decode_slice(data_b64, &mut stack_buf) {
+                    let inner = &stack_buf[..n];
+                    if let Some(ev) = try_parse_inner_fast(inner) {
+                        return Ok(ev);
+                    }
+                }
+            }
+        }
+    }
+
     let outer: Value =
         serde_json::from_slice(raw).map_err(|e| WebhookParseError::InvalidJson(e.to_string()))?;
 
@@ -104,6 +119,96 @@ pub fn parse_rbm_webhook(raw: &[u8]) -> Result<ParsedRbmEvent, WebhookParseError
     }
 
     parse_direct_webhook(&outer)
+}
+
+#[inline]
+fn extract_raw_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < data.len() && data[i] != b'"' {
+        i += 1;
+    }
+    if i >= data.len() {
+        return None;
+    }
+    Some(&data[start..i])
+}
+
+#[inline]
+fn try_parse_inner_fast(inner: &[u8]) -> Option<ParsedRbmEvent> {
+    if contains_subslice(inner, b"\\")
+        || contains_subslice(inner, br#""suggestionResponse""#)
+        || contains_subslice(inner, br#""userFile""#)
+        || contains_subslice(inner, br#""location""#)
+    {
+        return None;
+    }
+
+    if let Some(ev_bytes) = extract_raw_json_str(inner, br#""eventType""#) {
+        let msisdn = extract_raw_json_str(inner, br#""senderPhoneNumber""#)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_string)
+            .unwrap_or_default();
+        return match ev_bytes {
+            b"DELIVERED" => {
+                let msg_id = extract_raw_json_str(inner, br#""messageId""#)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_string)?;
+                Some(ParsedRbmEvent::Delivered { msg_id, msisdn })
+            }
+            b"READ" => {
+                let msg_id = extract_raw_json_str(inner, br#""messageId""#)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_string)?;
+                Some(ParsedRbmEvent::Read { msg_id, msisdn })
+            }
+            b"TTL_EXPIRATION_REVOKED" => {
+                let msg_id = extract_raw_json_str(inner, br#""messageId""#)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(str::to_string)?;
+                Some(ParsedRbmEvent::TtlExpired { msg_id, msisdn })
+            }
+            b"IS_TYPING" => Some(ParsedRbmEvent::Typing { msisdn }),
+            b"SUBSCRIBE" => Some(ParsedRbmEvent::Subscribed { msisdn }),
+            b"UNSUBSCRIBE" => Some(ParsedRbmEvent::Unsubscribed { msisdn }),
+            _ => None,
+        };
+    }
+
+    if let Some(text_bytes) = extract_raw_json_str(inner, br#""text""#) {
+        let msisdn = extract_raw_json_str(inner, br#""senderPhoneNumber""#)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_string)?;
+        let text = std::str::from_utf8(text_bytes).ok().map(str::to_string)?;
+        let agent_id = extract_raw_json_str(inner, br#""agentId""#)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_string);
+        return Some(ParsedRbmEvent::UserMessage {
+            msisdn,
+            agent_id,
+            text: Some(text),
+            file_url: None,
+            file_mime: None,
+            location_query: None,
+        });
+    }
+
+    None
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -566,6 +671,37 @@ mod tests {
         assert_eq!(
             parse_rbm_webhook(missing_data),
             Err(WebhookParseError::MissingData)
+        );
+    }
+
+    #[test]
+    fn pubsub_stack_fast_path_handles_events_and_plain_mo() {
+        let del = BASE64_STANDARD.encode(
+            br#"{"senderPhoneNumber":"+5511999990001","eventType":"DELIVERED","messageId":"m-fast"}"#,
+        );
+        let env = format!(r#"{{"message":{{"data":"{del}","attributes":{{"type":"event"}}}}}}"#);
+        assert_eq!(
+            parse_rbm_webhook(env.as_bytes()).unwrap(),
+            ParsedRbmEvent::Delivered {
+                msg_id: "m-fast".into(),
+                msisdn: "+5511999990001".into(),
+            }
+        );
+
+        let mo = BASE64_STANDARD.encode(
+            br#"{"senderPhoneNumber":"+5511999990001","messageId":"mo-fast","text":"oi tudo bem","agentId":"ag-1"}"#,
+        );
+        let env_mo = format!(r#"{{"message":{{"data":"{mo}","attributes":{{"type":"message"}}}}}}"#);
+        assert_eq!(
+            parse_rbm_webhook(env_mo.as_bytes()).unwrap(),
+            ParsedRbmEvent::UserMessage {
+                msisdn: "+5511999990001".into(),
+                agent_id: Some("ag-1".into()),
+                text: Some("oi tudo bem".into()),
+                file_url: None,
+                file_mime: None,
+                location_query: None,
+            }
         );
     }
 }

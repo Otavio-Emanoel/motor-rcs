@@ -134,6 +134,25 @@ pub fn make_hmac_template(secret: &[u8]) -> HmacSha512 {
     HmacSha512::new_from_slice(secret).expect("HMAC accepts any key size")
 }
 
+/// Decodes a 128-char hex HMAC-SHA512 signature directly onto the stack (zero heap alloc).
+#[inline]
+pub fn decode_hmac_signature_hex(signature_hex: &str) -> Option<[u8; 64]> {
+    hex_decode_64(signature_hex.trim())
+}
+
+/// Verifies an already-decoded 64-byte HMAC-SHA512 signature using a pre-keyed template
+/// in constant time (zero heap alloc).
+#[inline]
+pub fn verify_hmac_sha512_decoded(
+    template: &HmacSha512,
+    body: &[u8],
+    sig_bytes: &[u8; 64],
+) -> bool {
+    let mut mac = template.clone();
+    mac.update(body);
+    mac.verify_slice(sig_bytes).is_ok()
+}
+
 /// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) using a pre-keyed HMAC template
 /// in constant time (stack-allocated, zero heap alloc).
 #[inline]
@@ -142,12 +161,10 @@ pub fn verify_hmac_sha512_with_template(
     body: &[u8],
     signature_hex: &str,
 ) -> bool {
-    let Some(sig_bytes) = hex_decode_64(signature_hex.trim()) else {
+    let Some(sig_bytes) = decode_hmac_signature_hex(signature_hex) else {
         return false;
     };
-    let mut mac = template.clone();
-    mac.update(body);
-    mac.verify_slice(&sig_bytes).is_ok()
+    verify_hmac_sha512_decoded(template, body, &sig_bytes)
 }
 
 /// Verifies hex-encoded `X-Goog-Signature` (HMAC-SHA512) against raw body bytes

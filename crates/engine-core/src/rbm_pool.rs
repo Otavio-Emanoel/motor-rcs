@@ -1,7 +1,7 @@
-//! Persistent HTTP/2 connection pool to `rbm-mock` per worker thread.
+//! Persistent HTTP/2 connection pool to `rbm-mock` per worker thread (lock-free `RefCell`).
 
+use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -9,7 +9,6 @@ use hyper::client::conn::http2::{self, SendRequest};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 
 /// Outcome of an RBM HTTP/2 dispatch attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,11 +18,11 @@ pub enum RbmOutcome {
     RetryableError(u16),
 }
 
-/// Pool of persistent HTTP/2 connections owned by a single worker runtime.
+/// Pool of persistent HTTP/2 connections owned exclusively by a single worker runtime.
 pub struct RbmClientPool {
     target: SocketAddr,
-    conns: Vec<Mutex<Option<SendRequest<Full<Bytes>>>>>,
-    next_idx: AtomicUsize,
+    conns: Vec<RefCell<Option<SendRequest<Full<Bytes>>>>>,
+    next_idx: Cell<usize>,
 }
 
 impl RbmClientPool {
@@ -32,46 +31,52 @@ impl RbmClientPool {
         let size = size.max(1);
         let mut conns = Vec::with_capacity(size);
         for _ in 0..size {
-            conns.push(Mutex::new(None));
+            conns.push(RefCell::new(None));
         }
         Self {
             target,
             conns,
-            next_idx: AtomicUsize::new(0),
+            next_idx: Cell::new(0),
         }
     }
 
     /// Pre-warms all HTTP/2 connections in the pool.
     pub async fn warmup(&self) {
         for slot in &self.conns {
-            let mut guard = slot.lock().await;
-            if guard.is_none() {
+            if slot.borrow().is_none() {
                 if let Ok(sender) = connect_h2(self.target).await {
-                    *guard = Some(sender);
+                    *slot.borrow_mut() = Some(sender);
                 }
             }
         }
     }
 
-    /// Dispatches a message payload over a persistent HTTP/2 connection.
+    /// Dispatches a message payload over a persistent HTTP/2 connection (zero mutex lock).
     pub async fn dispatch(&self, msg_id: &str, payload: Bytes) -> anyhow::Result<RbmOutcome> {
-        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.conns.len();
-        let mut sender = {
-            let mut guard = self.conns[idx].lock().await;
-            let need_connect = match guard.as_ref() {
-                Some(s) => s.is_closed(),
-                None => true,
-            };
-            if need_connect {
-                *guard = Some(connect_h2(self.target).await?);
+        let cur = self.next_idx.get();
+        self.next_idx.set(cur.wrapping_add(1));
+        let idx = cur % self.conns.len();
+
+        let existing = {
+            let slot = self.conns[idx].borrow();
+            match slot.as_ref() {
+                Some(s) if !s.is_closed() => Some(s.clone()),
+                _ => None,
             }
-            guard.as_ref().unwrap().clone()
         };
 
-        if let Err(_e) = sender.ready().await {
-            let mut guard = self.conns[idx].lock().await;
+        let mut sender = match existing {
+            Some(s) => s,
+            None => {
+                let fresh = connect_h2(self.target).await?;
+                *self.conns[idx].borrow_mut() = Some(fresh.clone());
+                fresh
+            }
+        };
+
+        if sender.ready().await.is_err() {
             let fresh = connect_h2(self.target).await?;
-            *guard = Some(fresh.clone());
+            *self.conns[idx].borrow_mut() = Some(fresh.clone());
             sender = fresh;
             sender.ready().await?;
         }

@@ -47,7 +47,9 @@ use crate::billing::BillingTracker;
 use crate::callback_dispatcher::{ClientCallbackDispatcher, WebhookTarget};
 use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
 use crate::fallback::{FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
-use crate::fsm::{make_hmac_template, verify_hmac_sha512_with_template};
+use crate::fsm::{
+    decode_hmac_signature_hex, make_hmac_template, verify_hmac_sha512_decoded,
+};
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::oauth::OAuthTokenManager;
 use crate::oltp::OltpCache;
@@ -57,7 +59,8 @@ use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::rbm_payload::CanonicalMessage;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
 use crate::worker::{
-    BatchMessage, EngineMetrics, RbmWebhookEvent, SendMessageMeta, WorkerCommand, WorkerHandle,
+    BatchMessage, ClickCommand, EngineMetrics, RbmWebhookEvent, SendMessageMeta, WorkerCommand,
+    WorkerHandle,
 };
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
@@ -862,12 +865,11 @@ async fn handle_http(
             }
         }
         (&Method::POST, "/v1/webhooks/rbm") => {
-            let sig = req
+            let sig_decoded = req
                 .headers()
                 .get("x-goog-signature")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+                .and_then(decode_hmac_signature_hex);
 
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
@@ -880,7 +882,15 @@ async fn handle_http(
                 }
             };
 
-            if !verify_hmac_sha512_with_template(&state.hmac_template, &body_bytes, &sig) {
+            let Some(sig_bytes) = sig_decoded else {
+                state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    UNAUTHORIZED_BODY,
+                ));
+            };
+            if !verify_hmac_sha512_decoded(&state.hmac_template, &body_bytes, &sig_bytes) {
                 state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::UNAUTHORIZED,
@@ -1011,13 +1021,15 @@ async fn handle_http(
                     label,
                 } => {
                     let (msisdn_hash, worker_idx) = route_worker(&msisdn);
-                    let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::Click {
-                        msg_id,
-                        msisdn_hash,
-                        button_type,
-                        label,
-                        enqueued_at: Instant::now(),
-                    });
+                    let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::Click(
+                        Box::new(ClickCommand {
+                            msg_id,
+                            msisdn_hash,
+                            button_type,
+                            label,
+                            enqueued_at: Instant::now(),
+                        }),
+                    ));
                 }
                 ParsedRbmEvent::UserMessage {
                     msisdn,
@@ -1103,13 +1115,12 @@ async fn handle_http(
                 if line.is_empty() {
                     continue;
                 }
-                if rbm_payload::is_rich_payload(line) {
-                    let msg_id = extract_json_str(line, b"\"id\"")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
-                            format!("msg-{seq}")
-                        });
+                let scan = rbm_payload::scan_fast_message(line);
+                if scan.is_rich {
+                    let msg_id = scan.id.map(str::to_string).unwrap_or_else(|| {
+                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                        format!("msg-{seq}")
+                    });
                     let line_bytes = body_bytes.slice_ref(line);
                     let Ok((msisdn, out_payload, meta, _high_prio)) =
                         parse_rich_send(&line_bytes, &msg_id, default_account, &state.oltp)
@@ -1129,7 +1140,7 @@ async fn handle_http(
                     });
                     total_msgs += 1;
                 } else {
-                    let Some(msisdn_bytes) = extract_msisdn(line) else {
+                    let Some(msisdn_bytes) = scan.msisdn else {
                         continue;
                     };
                     let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
@@ -1137,12 +1148,10 @@ async fn handle_http(
                         state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let msg_id = extract_json_str(line, b"\"id\"")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
-                            format!("msg-{seq}")
-                        });
+                    let msg_id = scan.id.map(str::to_string).unwrap_or_else(|| {
+                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                        format!("msg-{seq}")
+                    });
                     let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
                     per_worker[worker_idx].push(BatchMessage {
                         msg_id,
@@ -1256,7 +1265,7 @@ async fn handle_http(
                     .map(|v| v.as_bytes())
                     .unwrap_or(b"default")
             };
-            let default_account = resolved_client.as_deref().unwrap_or("default").to_string();
+            let default_account = resolved_client.as_deref().unwrap_or("default");
             let allowed = LOCAL_LIMITER.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let limiter = opt.get_or_insert_with(|| {
@@ -1284,41 +1293,42 @@ async fn handle_http(
                 }
             };
 
-            let (msg_id, msisdn, out_payload, meta, body_high_prio) =
-                if rbm_payload::is_rich_payload(&body_bytes) {
-                    let msg_id = extract_json_str(&body_bytes, b"\"id\"")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("msg-{seq}"));
-                    match parse_rich_send(&body_bytes, &msg_id, &default_account, &state.oltp) {
-                        Ok((msisdn, out_payload, meta, high_prio)) => {
-                            (msg_id, msisdn, out_payload, Some(meta), high_prio)
-                        }
-                        Err(err) => {
-                            let err_json = serde_json::json!({ "error": err }).to_string();
-                            return Ok(cors_response(
-                                StatusCode::UNPROCESSABLE_ENTITY,
-                                "application/json",
-                                Bytes::from(err_json),
-                            ));
-                        }
+            let scan = rbm_payload::scan_fast_message(&body_bytes);
+            let (msg_id, msisdn, out_payload, meta, body_high_prio) = if scan.is_rich {
+                let msg_id = extract_json_str(&body_bytes, b"\"id\"")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("msg-{seq}"));
+                match parse_rich_send(&body_bytes, &msg_id, default_account, &state.oltp) {
+                    Ok((msisdn, out_payload, meta, high_prio)) => {
+                        (msg_id, msisdn, out_payload, Some(meta), high_prio)
                     }
-                } else {
-                    let msisdn_bytes = match extract_msisdn(&body_bytes) {
-                        Some(m) => m,
-                        None => {
-                            return Ok(static_response(
-                                StatusCode::BAD_REQUEST,
-                                "application/json",
-                                BAD_REQUEST_BODY,
-                            ));
-                        }
-                    };
-                    let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
-                    let msg_id = extract_json_str(&body_bytes, b"\"id\"")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("msg-{seq}"));
-                    (msg_id, msisdn, body_bytes, None, false)
+                    Err(err) => {
+                        let err_json = serde_json::json!({ "error": err }).to_string();
+                        return Ok(cors_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "application/json",
+                            Bytes::from(err_json),
+                        ));
+                    }
+                }
+            } else {
+                let msisdn_bytes = match scan.msisdn {
+                    Some(m) => m,
+                    None => {
+                        return Ok(static_response(
+                            StatusCode::BAD_REQUEST,
+                            "application/json",
+                            BAD_REQUEST_BODY,
+                        ));
+                    }
                 };
+                let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                let msg_id = scan
+                    .id
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("msg-{seq}"));
+                (msg_id, msisdn, body_bytes, None, false)
+            };
 
             if !state.optouts.is_empty() && state.optouts.is_opted_out(&msisdn) {
                 state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);

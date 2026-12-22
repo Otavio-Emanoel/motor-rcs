@@ -65,6 +65,15 @@ pub struct BatchMessage {
     pub meta: Option<Box<SendMessageMeta>>,
 }
 
+/// Action button click event payload (boxed inside [`WorkerCommand`] to keep ring slots small).
+pub struct ClickCommand {
+    pub msg_id: String,
+    pub msisdn_hash: u64,
+    pub button_type: String,
+    pub label: String,
+    pub enqueued_at: Instant,
+}
+
 /// Commands routed to a pinned worker via its dual-priority lock-free ring buffers.
 pub enum WorkerCommand {
     SendMessage {
@@ -91,13 +100,7 @@ pub enum WorkerCommand {
         agent_id: Option<String>,
     },
     /// Action button click event reported by RBM.
-    Click {
-        msg_id: String,
-        msisdn_hash: u64,
-        button_type: String,
-        label: String,
-        enqueued_at: Instant,
-    },
+    Click(Box<ClickCommand>),
     /// Message TTL revoked by the RBM gateway before delivery.
     TtlExpired {
         msg_id: String,
@@ -385,6 +388,8 @@ struct WorkerLocalState {
     recent_delivered_primary: BloomFilter,
     recent_delivered_secondary: BloomFilter,
     recent_delivered_rotated: Instant,
+    delivered_since_check: u64,
+    now_ms: u64,
     wheel: TimingWheel<String>,
     dlq: DeadLetterQueue,
     metrics: Arc<EngineMetrics>,
@@ -438,7 +443,10 @@ impl WorkerLocalState {
 
     #[inline]
     fn record_delivered_rcs(&mut self, msg_id: &str) {
-        if self.recent_delivered_rotated.elapsed() >= DELIVERED_BLOOM_ROTATE {
+        self.delivered_since_check = self.delivered_since_check.wrapping_add(1);
+        if (self.delivered_since_check & 1023) == 0
+            && self.recent_delivered_rotated.elapsed() >= DELIVERED_BLOOM_ROTATE
+        {
             let fresh =
                 BloomFilter::with_false_pos(0.001).expected_items(DELIVERED_BLOOM_ITEMS);
             self.recent_delivered_secondary =
@@ -460,7 +468,7 @@ impl WorkerLocalState {
     /// when a new session is opened (or an expired session is re-opened).
     #[inline]
     fn handle_user_message(&mut self, msisdn_hash: u64) -> bool {
-        let now = now_epoch_ms();
+        let now = self.now_ms;
         let expires_at = now.saturating_add(CONV_WINDOW_MS);
         self.metrics.inbound_mo.fetch_add(1, Ordering::Relaxed);
         if let Some(exp) = self.conversations.get_mut(&msisdn_hash) {
@@ -797,7 +805,7 @@ async fn run_worker_loop(
         }
     };
 
-    let rbm_pool = Arc::new(RbmClientPool::new(config.rbm_addr, config.rbm_pool_size));
+    let rbm_pool = Rc::new(RbmClientPool::new(config.rbm_addr, config.rbm_pool_size));
     rbm_pool.warmup().await;
 
     let telemetry = config
@@ -878,6 +886,8 @@ async fn run_worker_loop(
         recent_delivered_secondary: BloomFilter::with_false_pos(0.001)
             .expected_items(DELIVERED_BLOOM_ITEMS),
         recent_delivered_rotated: Instant::now(),
+        delivered_since_check: 0,
+        now_ms: now_epoch_ms(),
         wheel: TimingWheel::with_capacity(16_384),
         dlq: DeadLetterQueue::new(50, 2000, 3),
         metrics: Arc::clone(&metrics),
@@ -909,7 +919,7 @@ async fn run_worker_loop(
                 );
                 inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
             }
-            let pool = Arc::clone(&rbm_pool);
+            let pool = Rc::clone(&rbm_pool);
             let m_rbm = Arc::clone(&metrics);
             let inf_rbm = Arc::clone(&inflight);
             let st_inner = Rc::clone(&local_state);
@@ -1004,6 +1014,7 @@ async fn run_worker_loop(
     let mut ticks: u64 = 0;
 
     loop {
+        let mut fsm_dirty = false;
         while send_batch.len() < 4096 {
             let next_cmd = if let Some(cmd) = high_ring.try_pop() {
                 metrics.high_prio_processed.fetch_add(1, Ordering::Relaxed);
@@ -1098,13 +1109,14 @@ async fn run_worker_loop(
                         }
                     }
                 }
-                Some(WorkerCommand::Click {
-                    msg_id,
-                    msisdn_hash,
-                    button_type,
-                    label,
-                    enqueued_at,
-                }) => {
+                Some(WorkerCommand::Click(click)) => {
+                    let ClickCommand {
+                        msg_id,
+                        msisdn_hash,
+                        button_type,
+                        label,
+                        enqueued_at,
+                    } = *click;
                     metrics
                         .callback_queue
                         .record(enqueued_at.elapsed().as_micros() as u64);
@@ -1314,10 +1326,13 @@ async fn run_worker_loop(
                             st.metrics.late_rcs_discarded.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    fsm_dirty = true;
                 }
                 None => break,
             }
+        }
+        if fsm_dirty {
+            inflight.store(local_state.borrow().fsm.len() as u64, Ordering::Relaxed);
         }
 
         if send_batch.is_empty() {
@@ -1341,6 +1356,7 @@ async fn run_worker_loop(
                         }
                     }
                     inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    st.now_ms = now_epoch_ms();
                     ticks = ticks.wrapping_add(1);
                     if ticks % 100 == 0 {
                         st.prune_expired_conversations();
@@ -1374,7 +1390,7 @@ async fn run_worker_loop(
 
         if wal_ok && max_seq > 0 {
             let wal = Arc::clone(&wal);
-            let rbm_pool = Arc::clone(&rbm_pool);
+            let rbm_pool = Rc::clone(&rbm_pool);
             let m = Arc::clone(&metrics);
             let inf = Arc::clone(&inflight);
             let st_rc = Rc::clone(&local_state);
@@ -1442,7 +1458,7 @@ async fn run_worker_loop(
                             inf.store(st.fsm.len() as u64, Ordering::Relaxed);
                         }
 
-                        let pool = Arc::clone(&rbm_pool);
+                        let pool = Rc::clone(&rbm_pool);
                         let m_rbm = Arc::clone(&m);
                         let inf_rbm = Arc::clone(&inf);
                         let st_inner = Rc::clone(&st_rc);

@@ -14,7 +14,7 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
 
 /// Maximum number of pending callback jobs buffered before non-blocking drop.
@@ -135,10 +135,11 @@ impl ClientCallbackDispatcher {
         })
     }
 
-    /// Starts a bounded dispatcher with `worker_count.max(1)` background tasks.
+    /// Starts a bounded dispatcher with a single lock-free receiver task and up to
+    /// `worker_count.max(1)` concurrent outbound HTTP deliveries gated by a semaphore.
     ///
-    /// Workers hold only a [`Weak`] reference to the dispatcher so dropping the
-    /// returned [`Arc`] closes the channel and shuts down all workers cleanly.
+    /// The background task holds only a [`Weak`] reference to the dispatcher so dropping
+    /// the returned [`Arc`] closes the channel and shuts down cleanly.
     pub fn start(worker_count: usize) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(CALLBACK_QUEUE_CAPACITY);
         let dispatcher = Arc::new(Self {
@@ -149,15 +150,11 @@ impl ClientCallbackDispatcher {
             dropped: AtomicU64::new(0),
         });
 
-        let shared_rx = Arc::new(Mutex::new(rx));
-        let count = worker_count.max(1);
-        for worker_idx in 0..count {
-            let rx_ref = Arc::clone(&shared_rx);
-            let weak = Arc::downgrade(&dispatcher);
-            tokio::spawn(async move {
-                worker_loop(worker_idx, rx_ref, weak).await;
-            });
-        }
+        let sem = Arc::new(Semaphore::new(worker_count.max(1)));
+        let weak = Arc::downgrade(&dispatcher);
+        tokio::spawn(async move {
+            dispatch_coordinator_loop(rx, sem, weak).await;
+        });
 
         dispatcher
     }
@@ -185,33 +182,33 @@ impl ClientCallbackDispatcher {
     }
 }
 
-async fn worker_loop(
-    worker_idx: usize,
-    rx: Arc<Mutex<mpsc::Receiver<ClientCallbackJob>>>,
+async fn dispatch_coordinator_loop(
+    mut rx: mpsc::Receiver<ClientCallbackJob>,
+    sem: Arc<Semaphore>,
     weak: Weak<ClientCallbackDispatcher>,
 ) {
-    loop {
-        let maybe_job = {
-            let mut guard = rx.lock().await;
-            guard.recv().await
-        };
-
-        let Some(job) = maybe_job else {
-            tracing::debug!(worker = worker_idx, "callback dispatcher worker stopping");
+    while let Some(job) = rx.recv().await {
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
             break;
         };
-
-        let ok = deliver_with_retries(&job).await;
-        if let Some(dispatcher) = weak.upgrade() {
-            if ok {
-                dispatcher.delivered.fetch_add(1, Ordering::Relaxed);
-            } else {
-                dispatcher.failed.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
+        if weak.strong_count() == 0 {
+            drop(permit);
             break;
         }
+        let weak_job = weak.clone();
+        tokio::spawn(async move {
+            let ok = deliver_with_retries(&job).await;
+            if let Some(dispatcher) = weak_job.upgrade() {
+                if ok {
+                    dispatcher.delivered.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    dispatcher.failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            drop(permit);
+        });
     }
+    tracing::debug!("callback dispatcher coordinator stopping");
 }
 
 async fn deliver_with_retries(job: &ClientCallbackJob) -> bool {
@@ -492,6 +489,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
 
     #[derive(Debug)]
     struct CapturedRequest {

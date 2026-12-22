@@ -238,75 +238,49 @@ pub fn build_webhook_body(
         return Bytes::from(serde_json::to_vec(&json).expect("serialize direct webhook"));
     }
 
-    let (attr_type, inner) = match event_type {
+    let (attr_type, inner_str) = match event_type {
         "DELIVERED" | "READ" => (
             "event",
-            serde_json::json!({
-                "senderPhoneNumber": msisdn,
-                "eventType": event_type,
-                "messageId": msg_id,
-            }),
+            format!(
+                r#"{{"senderPhoneNumber":"{msisdn}","eventType":"{event_type}","messageId":"{msg_id}"}}"#
+            ),
         ),
         "TTL_EXPIRATION_REVOKED" => (
             "server_event",
-            serde_json::json!({
-                "senderPhoneNumber": msisdn,
-                "eventType": "TTL_EXPIRATION_REVOKED",
-                "messageId": msg_id,
-            }),
+            format!(
+                r#"{{"senderPhoneNumber":"{msisdn}","eventType":"TTL_EXPIRATION_REVOKED","messageId":"{msg_id}"}}"#
+            ),
         ),
         "USER_MESSAGE" => (
             "message",
-            serde_json::json!({
-                "senderPhoneNumber": msisdn,
-                "messageId": msg_id,
-                "text": "Sim, quero saber mais!",
-            }),
+            format!(
+                r#"{{"senderPhoneNumber":"{msisdn}","messageId":"{msg_id}","text":"Sim, quero saber mais!"}}"#
+            ),
         ),
         "CLICK" => {
-            let postback = serde_json::json!({
-                "event": "click",
-                "type": "url",
-                "data": "Saiba mais",
-                "message_id": msg_id,
-            });
-            let postback_bytes =
-                serde_json::to_vec(&postback).expect("serialize click postback");
-            let postback_b64 = BASE64_STANDARD.encode(postback_bytes);
+            let postback_str = format!(
+                r#"{{"event":"click","type":"url","data":"Saiba mais","message_id":"{msg_id}"}}"#
+            );
+            let postback_b64 = BASE64_STANDARD.encode(postback_str.as_bytes());
             (
                 "message",
-                serde_json::json!({
-                    "senderPhoneNumber": msisdn,
-                    "messageId": msg_id,
-                    "suggestionResponse": {
-                        "type": "ACTION",
-                        "text": "Saiba mais",
-                        "postbackData": postback_b64,
-                    },
-                }),
+                format!(
+                    r#"{{"senderPhoneNumber":"{msisdn}","messageId":"{msg_id}","suggestionResponse":{{"type":"ACTION","text":"Saiba mais","postbackData":"{postback_b64}"}}}}"#
+                ),
             )
         }
         _ => (
             "event",
-            serde_json::json!({
-                "senderPhoneNumber": msisdn,
-                "eventType": event_type,
-                "messageId": msg_id,
-            }),
+            format!(
+                r#"{{"senderPhoneNumber":"{msisdn}","eventType":"{event_type}","messageId":"{msg_id}"}}"#
+            ),
         ),
     };
 
-    let inner_bytes = serde_json::to_vec(&inner).expect("serialize inner pubsub payload");
-    let data_b64 = BASE64_STANDARD.encode(inner_bytes);
-    let outer = serde_json::json!({
-        "message": {
-            "data": data_b64,
-            "attributes": {
-                "type": attr_type,
-            },
-        }
-    });
-    Bytes::from(serde_json::to_vec(&outer).expect("serialize pubsub envelope"))
+    let data_b64 = BASE64_STANDARD.encode(inner_str.as_bytes());
+    Bytes::from(format!(
+        r#"{{"message":{{"data":"{data_b64}","attributes":{{"type":"{attr_type}"}}}}}}"#
+    ))
 }
 
 async fn dispatch_webhook(

@@ -294,14 +294,25 @@ docker compose up --build -d
 - **Novos campos em `GET /metrics`:** `high_prio_processed`, `wal_replayed`, `clicks`, `optout_blocked`, `optout_auto`, `billing_basic`, `billing_single`, `billing_sessions`, `client_callbacks_enqueued`, `client_callbacks_delivered`, `client_callbacks_failed`, `fallback_whatsapp`, `fallback_email`.
 - **Schemas atualizados:** `deploy/postgres/init.sql` (`brands`, `agents`, `optouts`, `billing_entries`, `client_callbacks`, `clients.billing_regime`) e `deploy/clickhouse/init.sql` (`billing_type`, `button_label`, `hourly_billing_rollup`, `mv_hourly_billing_rollup`).
 
-### Benchmarks Pós-Integração (VPS 2 vCPUs, 90/90 testes OK)
+### Benchmarks Pós-Otimização de Hot Path (VPS 2 vCPUs, 92/92 testes OK)
 
-| Cenário | Vazão | Destaque |
-| --- | --- | --- |
-| **Regressão `batch=1` (100k msgs)** | **`5.011,70 TPS`** | `0` erros, `RSS: 49,53 MB`, `callback_queue_p50: 0,630 ms`, `p99: 58,05 ms` |
-| **Batch `batch=32` + backpressure (15 s)** | **`8.641,78 TPS`** | `133.000 / 133.000` drenadas, `RSS: 293,58 MB`, `0` duplicações |
-| **200k conversacional + Click + Pub/Sub base64 + Billing** | **`3.306,11 TPS`** (`~9.753 webhooks/s`, `~16.365 req/s`) | **`589.977` webhooks reconciliados 1:1** (`200k DELIVERED + 179.917 READ + 149.780 MO + 60.280 CLICK`), `billing`: `{"basic":149780,"clicks":60280,"sessions":99721,"single":200000}`, `callback_queue_p50: 0,419 ms`, `RSS: 124,23 MB`, `0` erros |
-| **Smoke test `--require-auth` + `high` priority** | — | Sem chave: `401`; com chave + `X-Priority: high`: `202` (`high_prio_processed: 2`), `/v1/agents` e `/v1/brands` OK, `SIGTERM` limpo |
+Otimizações aplicadas nesta rodada:
+- Scanner single-pass `rbm_payload::scan_fast_message` (substitui 8 varreduras `windows()` por mensagem e remove alocação de `default_account` no fast path).
+- Decode do header `X-Goog-Signature` direto na stack (`decode_hmac_signature_hex` + `verify_hmac_sha512_decoded`, zero alocação de `String` por webhook).
+- Fast path Cloud Pub/Sub base64 em buffer de stack `[u8; 512]` no decoder (`pubsub.rs`) e serialização direta sem árvores `serde_json::Value` no `rbm-mock`.
+- `RbmClientPool` lock-free (`RefCell` + `Cell`, já exclusivo de cada worker `current_thread`).
+- `WorkerCommand::Click(Box<ClickCommand>)`, cache de `now_ms` no worker (100 ms), checagem de rotação do Bloom a cada 1.024 entregas e `inflight.store` uma vez por lote drenado.
+- `ClientCallbackDispatcher` sem `Mutex` (single receiver + `Semaphore`).
+
+| Cenário ao vivo | Antes | Depois | Destaques |
+| --- | --- | --- | --- |
+| **1. `batch=1` fast path (100k msgs)** | `5.011,70 TPS` (`p99: 58,05 ms`) | **`5.652,62 TPS` (`+12,8%`)** | `p50: 21,28 ms`, `p99: 47,23 ms` (`−18,6%`), `callback_queue_p50: 0,585 ms`, `RSS: 51,65 MB`, `0` erros |
+| **2. `batch=32` + backpressure (15 s)** | `8.641,78 TPS` | **`8.135 TPS` drenados** (`122.030/122.030`) | `121.982` RCS + `48` SMS fallback, `0` duplicações, `callback_queue_p50: 1,231 ms`, `RSS: 352,44 MB` |
+| **3. 200k conversacional + Click + Pub/Sub base64 + Billing** | `3.306,11 TPS` (`p99 cb: 4,295 ms`) | **`3.525,26 TPS` (`+6,6%`)** | `~10.405 wh/s`, `~17.456 req/s`, **`590.295` webhooks reconciliados 1:1**, `callback_queue_p50: 0,411 ms`, `p99: 3,971 ms`, `RSS: 124,83 MB` |
+| **4. Rich card + `0800`/E.164 + Copy + callbacks HTTP reais (5k)** | — | **`1.856,46 TPS`** *(sink Python `8×4`)* | `5.000/5.000` `delivered_rcs`, **`5.000/5.000` `client_callbacks_delivered`**, sink: `{"received":5000,"x_trace_ok":5000}`, `RSS: 66,30 MB` |
+| **5. Chaos `404` + `TTL_EXPIRATION_REVOKED` 20% (50k)** | — | **`5.278,07 TPS`** | `40.022` RCS + `9.978` SMS = **`50.000` exato**, `p99: 46,91 ms`, `0` duplicações, `0` `late_rcs_discarded` |
+| **6. `--require-auth` + prioridade `high` + opt-out** | — | OK | Sem chave: `401`, opt-out manual/auto (`"pare"`): `422`, `high` auth: `202` (`high_prio_processed: 3`), `/v1/agents` e `/v1/brands` OK |
+| **7. Crash recovery real (`SIGKILL` + `--wal-replay`)** | — | OK | `BEFORE_CRASH`: `5` accepted / `0` delivered → `AFTER_RECOVERY`: **`wal_replayed: 5`**, **`dispatched_rbm: 5`**, `callback_queue_p50: 0,006 ms` |
 
 ---
 
@@ -309,6 +320,6 @@ docker compose up --build -d
 
 1. **Escala de CPU:** todos os testes atuais foram limitados a **2 vCPUs** compartilhados entre `engine-core`, `rbm-mock`, `smpp-mock` e `loadgen`. Isolar os mocks/gerador e subir para 8–16 vCPUs (`--workers N`) multiplica o TPS quase linearmente.
 2. **Edge + Worker no mesmo thread (`SO_REUSEPORT`):** colocar o listener HTTP/2 dentro de cada worker elimina a troca de contexto entre edge e worker.
-3. **Otimizar checagem rápida do fast path:** substituir múltiplos `windows()` scans de `is_rich_payload` / `is_pubsub_envelope` por parser single-pass para recuperar os ~16% de overhead em `batch=1` (`5,0k → ~6,0k TPS`).
+3. **Disparar replay do WAL após `bind_listener`:** no Cenário 7, os 5 registros foram reenviados no boot antes da porta `18080` abrir, fazendo 2 webhooks iniciais do mock chegarem antes do accept (3/5 `delivered_rcs`). Disparar o replay só após o listener HTTP/2 estar ativo garante 5/5 imediatos.
 4. **Persistência externa de sessões conversacionais 24h e callbacks:** em cluster multi-nó, apoiar `conversations` e `optouts` em **Dragonfly/Valkey** ou **ScyllaDB**.
 5. **Integração na Web UI:** exibir `callback_queue_*`, `clicks`, `billing_*` e `optout_*` no painel Next.js.

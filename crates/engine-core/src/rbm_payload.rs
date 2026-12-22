@@ -15,16 +15,6 @@ const MAX_CARD_TITLE_CHARS: usize = 200;
 const MAX_CARD_DESCRIPTION_CHARS: usize = 2000;
 const MAX_COPY_TEXT_CHARS: usize = 1024;
 
-const RICH_MARKERS: &[&[u8]] = &[
-    br#""card""#,
-    br#""carousel""#,
-    br#""media""#,
-    br#""suggestions""#,
-    br#""webhook""#,
-    br#""fallback_"#,
-    br#""type""#,
-];
-
 /// Validation error returned when translating a [`CanonicalMessage`] to RBM JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PayloadValidationError {
@@ -177,14 +167,114 @@ pub fn decode_click_postback(b64: &str) -> Option<ClickPostback> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Fast byte-slice check determining whether `raw` contains rich payload keys.
+/// Zero-allocation result of scanning an incoming JSON message in a single pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastMessageScan<'a> {
+    pub msisdn: Option<&'a [u8]>,
+    pub id: Option<&'a str>,
+    pub is_rich: bool,
+}
+
+/// Single-pass scanner that checks for rich/extended keys while extracting
+/// `"msisdn"` and `"id"` for simple payloads (avoids 8 separate `windows()` scans).
+#[inline]
+pub fn scan_fast_message(raw: &[u8]) -> FastMessageScan<'_> {
+    let mut result = FastMessageScan::default();
+    let len = raw.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if raw[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        let mut j = key_start;
+        while j < len && raw[j] != b'"' {
+            if raw[j] == b'\\' && j + 1 < len {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        if j >= len {
+            break;
+        }
+        let key = &raw[key_start..j];
+        i = j + 1;
+
+        // Skip optional whitespace to check if this token is an object key (followed by ':').
+        let mut k = i;
+        while k < len && matches!(raw[k], b' ' | b'\t' | b'\n' | b'\r') {
+            k += 1;
+        }
+        if k >= len || raw[k] != b':' {
+            continue;
+        }
+        i = k + 1;
+        while i < len && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+
+        // Check rich/extended keys first for immediate early exit.
+        if is_rich_key(key) {
+            result.is_rich = true;
+            return result;
+        }
+
+        // Capture simple string values for "msisdn" / "id" in the same pass.
+        if i < len && raw[i] == b'"' {
+            let val_start = i + 1;
+            let mut v = val_start;
+            while v < len && raw[v] != b'"' {
+                if raw[v] == b'\\' && v + 1 < len {
+                    v += 2;
+                    continue;
+                }
+                v += 1;
+            }
+            if v >= len {
+                break;
+            }
+            let val = &raw[val_start..v];
+            if key == b"msisdn" && result.msisdn.is_none() && !val.is_empty() {
+                result.msisdn = Some(val);
+            } else if key == b"id" && result.id.is_none() && !val.is_empty() {
+                if let Ok(s) = std::str::from_utf8(val) {
+                    result.id = Some(s);
+                }
+            }
+            i = v + 1;
+        }
+    }
+
+    result
+}
+
+#[inline]
+fn is_rich_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"card"
+            | b"carousel"
+            | b"media"
+            | b"suggestions"
+            | b"webhook"
+            | b"type"
+            | b"priority"
+            | b"ext_id"
+            | b"agent_id"
+            | b"campaign_id"
+    ) || key.starts_with(b"fallback_")
+}
+
+/// Fast single-pass check determining whether `raw` contains rich payload keys.
 ///
 /// Simple payloads such as `{"msisdn":"...","text":"..."}` return `false` and bypass
 /// full `serde_json` deserialization.
+#[inline]
 pub fn is_rich_payload(raw: &[u8]) -> bool {
-    RICH_MARKERS
-        .iter()
-        .any(|marker| contains_subslice(raw, marker))
+    scan_fast_message(raw).is_rich
 }
 
 /// Translates a [`CanonicalMessage`] into Google RBM `{"contentMessage": ...}` JSON.
@@ -257,13 +347,6 @@ pub fn translate_to_rbm(
     }
 
     Ok(json!({ "contentMessage": Value::Object(content) }))
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn validate_max_chars(
@@ -927,5 +1010,30 @@ mod tests {
             translate_to_rbm("m1", &too_long),
             Err(PayloadValidationError::InvalidCopyText { .. })
         ));
+    }
+
+    #[test]
+    fn single_pass_scan_fast_message() {
+        let simple = br#"{"msisdn":"+5511999990001","text":"hello world"}"#;
+        let s = scan_fast_message(simple);
+        assert!(!s.is_rich);
+        assert_eq!(s.msisdn, Some(b"+5511999990001".as_slice()));
+        assert_eq!(s.id, None);
+
+        let with_id = br#"{ "id" : "msg-42" , "msisdn" : "+5511988887777", "text": "type is ok in value" }"#;
+        let s2 = scan_fast_message(with_id);
+        assert!(!s2.is_rich);
+        assert_eq!(s2.msisdn, Some(b"+5511988887777".as_slice()));
+        assert_eq!(s2.id, Some("msg-42"));
+
+        for rich in [
+            br#"{"msisdn":"+5511999990001","card":{"title":"hi"}}"#.as_slice(),
+            br#"{"msisdn":"+5511999990001","webhook":{"url":"http://x"}}"#.as_slice(),
+            br#"{"msisdn":"+5511999990001","priority":"high"}"#.as_slice(),
+            br#"{"msisdn":"+5511999990001","fallback_channel":"sms"}"#.as_slice(),
+            br#"{"msisdn":"+5511999990001","type":"card"}"#.as_slice(),
+        ] {
+            assert!(scan_fast_message(rich).is_rich, "expected rich: {}", String::from_utf8_lossy(rich));
+        }
     }
 }
