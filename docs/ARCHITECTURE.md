@@ -11,13 +11,13 @@ Este documento consolida **todo o funcionamento atual**, o **fluxo ponta a ponta
 
 | Componente | Caminho | Responsabilidade |
 | --- | --- | --- |
-| `engine-core` | `crates/engine-core/` | Edge HTTP/2 + HTTP/1.1 + WebSocket, workers *Thread-per-Core* fixados por core, FSM, idempotência, rate limit, backpressure, DLQ, janelas conversacionais 24h, métricas, cache OLTP (`DashMap`) e coletor ClickHouse. |
+| `engine-core` | `crates/engine-core/` | Edge HTTP/2 + HTTP/1.1 + WebSocket, auth em RAM (`--require-auth`), workers *Thread-per-Core* com fila dupla de prioridade (`high_ring`/`low_ring`), FSM, tradutor RBM rico, decoder Cloud Pub/Sub base64, opt-out, roteador multi-tenant, billing pós-janela, dispatcher de callbacks com headers customizados, fallback multicanal, OAuth2 cacheado, shutdown gracioso (`SIGTERM`/`SIGINT`), cache OLTP (`DashMap`) e coletor ClickHouse. |
 | `wal` | `crates/wal/` | Write-Ahead Log append-only com blocos comprimidos LZ4, *Group Commit* (`fdatasync`) e enfileiramento *zero-copy* via `Bytes`. |
 | `timing-wheel` | `crates/timing-wheel/` | *Hierarchical Timing Wheel* thread-local $\mathcal{O}(1)$ em arena pré-alocada para timeout determinístico de fallback RCS → SMS. |
 | `smpp-client` | `crates/smpp-client/` | Cliente binário SMPP 3.4 com *Sliding Window Pipelining* (`bind_transceiver`, `submit_sm`, recebimento de `deliver_sm` DLR). |
 | `smpp-mock` | `crates/smpp-mock/` | Simulador de SMSC SMPP 3.4 local com delay configurável de DLR (`--dlr-delay-ms`). |
-| `rbm-mock` | `crates/rbm-mock/` | Simulador HTTP/2 do Google RBM com diretório em RAM, webhooks assinados com HMAC-SHA512, injeção de caos e simulação conversacional (`--read-rate`, `--reply-rate`, `--multi-reply-rate`). |
-| `loadgen` | `crates/loadgen/` | Gerador de carga HTTP/2 com `hdrhistogram`, suporte a `--total-messages`, `--num-phones` (MSISDNs únicos on-the-fly acima de 2.048) e `--batch-size` (NDJSON). |
+| `rbm-mock` | `crates/rbm-mock/` | Simulador HTTP/2 RBM com diretório em RAM, webhooks assinados com HMAC-SHA512, injeção de caos, `--use-404-for-no-rcs`, `--pubsub-envelope` (base64), `--click-rate`, `--ttl-revoke-rate`, `--read-rate`, `--reply-rate`, `--multi-reply-rate` e endpoints `/v1/brands`, `/v1/agents`, `/v1/capabilities`. |
+| `loadgen` | `crates/loadgen/` | Gerador de carga HTTP/2 com `hdrhistogram`, suporte a `--total-messages`, `--num-phones`, `--batch-size` (NDJSON), `--api-key`, `--priority`, `--rich-card` e `--webhook-url`. |
 | `web-ui` | `web-ui/` | Interface Next.js + Tailwind CSS com celulares virtuais ao vivo via `/ws` e consulta histórica no ClickHouse. |
 | `deploy` | `deploy/` | DDLs do PostgreSQL 16 (`deploy/postgres/init.sql`), ClickHouse 24.8 (`deploy/clickhouse/`), scripts de benchmark OLAP e `Dockerfile.rust`. |
 
@@ -276,13 +276,39 @@ docker compose up --build -d
 
 ---
 
-## 8. Limitações Atuais e Próximos Passos Recomendados
+## 8. Recursos de Produção Implementados
+
+- **Autenticação obrigatória (`--require-auth`):** valida `X-Api-Key` ou `Authorization: Bearer <token>` no `OltpCache` em RAM (`DashMap`, zero SQL), checando se o cliente está ativo e retornando `401 Unauthorized` em caso de falha.
+- **Fila dupla de prioridade por worker (`high_ring` / `low_ring`):** webhooks, cliques, TTL expirado, `USER_MESSAGE` e envios com `priority: "high"` / `X-Priority: high` sempre são drenados antes das campanhas e lotes normais.
+- **Normalização BR e Opt-Out (`phone.rs`):** E.164 (`+55` + 9º dígito móvel), preservação de `0800` sem `+55` em ações `dial`, preservação de rótulos humanos (`is_phone_label`), `OptOutRegistry` lock-free e bloqueio automático (`422` no envio unitário, skip + contagem no batch) + palavras-chave (`pare`, `stop`, `sair`, `cancelar`, `descadastrar`).
+- **Contrato RBM completo (`rbm_payload.rs`):** `text` (≤3.072), `media` (`http`/`https` + `forceRefresh`), `card` (`VERTICAL`/`HORIZONTAL`, `title` ≤200, `description` ≤2.000, `thumbnailImageAlignment` apenas horizontal), `carousel`, e os 6 tipos de botão (`reply`, `url`, `dial`, `location`, `event` descartado com warning se incompleto, `copy` estrito ≤1.024). Gera `postbackData` em base64 para rastreamento de cliques.
+- **Decoder Cloud Pub/Sub base64 (`pubsub.rs`):** decodifica `message.data` + `attributes.type` (`event`, `server_event`, `message`), tratando `DELIVERED`, `READ`, `TTL_EXPIRATION_REVOKED`, `IS_TYPING`, `SUBSCRIBE`, `UNSUBSCRIBE`, `USER_MESSAGE` (texto, arquivo, localização, `REPLY`) e `CLICK`.
+- **Callbacks de saída para clientes (`callback_dispatcher.rs`):** fila assíncrona bounded (`32.768`, `try_send`), pool de workers (`--callback-workers`), **envio real de todos os `webhook.headers` customizados** (filtrando headers hop-by-hop inseguros) e retry exponencial com *full jitter*.
+- **Fallback multicanal (`fallback.rs`):** suporta `none` (evita loop), `sms` (SMPP 3.4), `whatsapp` e `email` (`--fallback-whatsapp-url`, `--fallback-email-url`).
+- **Roteador conversacional multi-tenant (`conversation_router.rs`):** histórico limitado por MSISDN (`10` outbounds, máx. `200k` números) resolvendo o dono correto da resposta quando um mesmo `gw_id` de agente é compartilhado entre várias contas.
+- **Billing pós-janela (`billing.rs`):** classificação `basic` / `single` / `session` (24h), status faturáveis (`SENT_RCS`, `DELIVERED_RCS`, `READ_RCS`, `CLICK`) e liquidação por regime (`prepaid`, `postpaid`, `invoiced`) sem debitar saldo de contas faturadas.
+- **Gerenciador OAuth2 (`oauth.rs`):** carregamento exclusivo via variáveis de ambiente (`RBM_ACCESS_TOKEN`, `RBM_CREDENTIALS_FILE`, `RBM_CREDENTIALS_JSON`), cache de 1h com margem de renovação de 300s, override por agente e `invalidate_on_401`.
+- **Crash recovery via WAL (`--wal-replay`):** framing `Pending`/`Completed` (`encode_pending` / `encode_completed`) + `WalReader::replay_pending()` recuperando mensagens inacabadas no boot.
+- **Guarda de startup + shutdown gracioso:** valida `rcs_timeout_ms > 5`, `ring_capacity >= 64` e `max_inflight > 0` antes de abrir portas; trata `SIGINT` e `SIGTERM` draining conexões e sincronizando todos os shards de WAL.
+- **Novos endpoints:** `GET /v1/billing/summary`, `GET/POST/DELETE /v1/optouts`, `GET /v1/agents`, `GET /v1/brands`.
+- **Novos campos em `GET /metrics`:** `high_prio_processed`, `wal_replayed`, `clicks`, `optout_blocked`, `optout_auto`, `billing_basic`, `billing_single`, `billing_sessions`, `client_callbacks_enqueued`, `client_callbacks_delivered`, `client_callbacks_failed`, `fallback_whatsapp`, `fallback_email`.
+- **Schemas atualizados:** `deploy/postgres/init.sql` (`brands`, `agents`, `optouts`, `billing_entries`, `client_callbacks`, `clients.billing_regime`) e `deploy/clickhouse/init.sql` (`billing_type`, `button_label`, `hourly_billing_rollup`, `mv_hourly_billing_rollup`).
+
+### Benchmarks Pós-Integração (VPS 2 vCPUs, 90/90 testes OK)
+
+| Cenário | Vazão | Destaque |
+| --- | --- | --- |
+| **Regressão `batch=1` (100k msgs)** | **`5.011,70 TPS`** | `0` erros, `RSS: 49,53 MB`, `callback_queue_p50: 0,630 ms`, `p99: 58,05 ms` |
+| **Batch `batch=32` + backpressure (15 s)** | **`8.641,78 TPS`** | `133.000 / 133.000` drenadas, `RSS: 293,58 MB`, `0` duplicações |
+| **200k conversacional + Click + Pub/Sub base64 + Billing** | **`3.306,11 TPS`** (`~9.753 webhooks/s`, `~16.365 req/s`) | **`589.977` webhooks reconciliados 1:1** (`200k DELIVERED + 179.917 READ + 149.780 MO + 60.280 CLICK`), `billing`: `{"basic":149780,"clicks":60280,"sessions":99721,"single":200000}`, `callback_queue_p50: 0,419 ms`, `RSS: 124,23 MB`, `0` erros |
+| **Smoke test `--require-auth` + `high` priority** | — | Sem chave: `401`; com chave + `X-Priority: high`: `202` (`high_prio_processed: 2`), `/v1/agents` e `/v1/brands` OK, `SIGTERM` limpo |
+
+---
+
+## 9. Próximos Passos Recomendados
 
 1. **Escala de CPU:** todos os testes atuais foram limitados a **2 vCPUs** compartilhados entre `engine-core`, `rbm-mock`, `smpp-mock` e `loadgen`. Isolar os mocks/gerador e subir para 8–16 vCPUs (`--workers N`) multiplica o TPS quase linearmente.
-2. **Edge + Worker no mesmo thread (`SO_REUSEPORT`):** hoje existem 2 threads edge Tokio + 2 workers pinned + 2 threads de WAL disputando 2 cores. Colocar o listener HTTP/2 dentro de cada worker elimina a troca de contexto entre edge e worker.
-3. **Batching também no dispatch RBM / `msg_id` numérico (`u64`):** internamente `msg_id` e `msisdn` ainda usam `String` no `fsm` e nas rotas HTTP.
-4. **Persistência externa de sessões conversacionais 24h:** em cluster multi-nó ou acima de milhões de sessões abertas, mover `conversations` para **Dragonfly/Valkey** (TTL nativo) ou **ScyllaDB** (durabilidade + lookup por `msisdn`/`message_id`).
-5. **Priorização de inbound (`USER_MESSAGE`):** separar fila/worker prioritário para respostas humanas em tempo real não sofrerem atraso durante campanhas massivas.
-6. **Flag CLI `--max-inflight`:** hoje `max_inflight_per_worker = 16_384` está fixo em `EngineState::with_config`.
-7. **Integração de `callback_queue_*` na Web UI / `/ws`:** já está exposta em `GET /metrics`, mas ainda não é renderizada no painel Next.js.
-8. **Saúde de disco:** o ambiente de VPS atual possui pouco espaço livre (~1,8–2,9 GB); `target/debug` (`4,5 GB`) e imagens Docker antigas podem ser limpos antes de novos testes com ClickHouse ou ScyllaDB.
+2. **Edge + Worker no mesmo thread (`SO_REUSEPORT`):** colocar o listener HTTP/2 dentro de cada worker elimina a troca de contexto entre edge e worker.
+3. **Otimizar checagem rápida do fast path:** substituir múltiplos `windows()` scans de `is_rich_payload` / `is_pubsub_envelope` por parser single-pass para recuperar os ~16% de overhead em `batch=1` (`5,0k → ~6,0k TPS`).
+4. **Persistência externa de sessões conversacionais 24h e callbacks:** em cluster multi-nó, apoiar `conversations` e `optouts` em **Dragonfly/Valkey** ou **ScyllaDB**.
+5. **Integração na Web UI:** exibir `callback_queue_*`, `clicks`, `billing_*` e `optout_*` no painel Next.js.

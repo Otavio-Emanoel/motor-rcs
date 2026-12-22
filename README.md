@@ -2,7 +2,14 @@
 
 Motor de mensageria *Shared-Nothing* (*Thread-per-Core*) com ingestão HTTP/2, Write-Ahead Log (WAL) comprimido em blocos LZ4 com Group Commit, Hierarchical Timing Wheel $\mathcal{O}(1)$ para fallback determinístico RCS → SMS (SMPP 3.4), persistência OLTP (PostgreSQL 16), telemetria OLAP assíncrona (ClickHouse) e painel Web UI em Next.js com celulares virtuais ao vivo.
 
-Especificação técnica completa em [docs/TECH_STACK.md](docs/TECH_STACK.md).
+Especificação técnica completa em [docs/TECH_STACK.md](docs/TECH_STACK.md), arquitetura detalhada e benchmarks atualizados em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), e fluxograma em [docs/ARCHITECTURE.puml](docs/ARCHITECTURE.puml).
+
+## Recursos de Produção
+
+- **Fila dupla de prioridade por worker** (`high_ring` para callbacks/MO/cliques/prioridade alta, `low_ring` para campanhas/batch).
+- **Ingestão em lote NDJSON** (`POST /v1/messages/batch`) com **backpressure** (`--max-inflight`, `503` protegendo RAM).
+- **Contrato RBM completo:** `text`, `media`, `card`, `carousel`, 6 tipos de botão (`reply`, `url`, `dial` com `0800`/E.164, `location`, `event`, `copy` ≤1.024), `postbackData` em base64 e decoder Cloud Pub/Sub base64.
+- **Autenticação opcional em RAM (`--require-auth`), opt-out automático (`"pare"`), roteamento conversacional multi-tenant, callbacks de saída com headers customizados, fallback multicanal (`none`/`sms`/`whatsapp`/`email`), billing pós-janela (`basic`/`single`/`session`), OAuth2 cacheado, replay do WAL (`--wal-replay`) e shutdown gracioso (`SIGTERM`/`SIGINT`).**
 
 ## Arquitetura do Monorepo
 
