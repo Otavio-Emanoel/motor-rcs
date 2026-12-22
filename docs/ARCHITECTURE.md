@@ -316,10 +316,38 @@ Otimizações aplicadas nesta rodada:
 
 ---
 
-## 9. Próximos Passos Recomendados
+## 9. Auditoria de Produção Real (6 Testes & Checklist Go-Live)
 
-1. **Escala de CPU:** todos os testes atuais foram limitados a **2 vCPUs** compartilhados entre `engine-core`, `rbm-mock`, `smpp-mock` e `loadgen`. Isolar os mocks/gerador e subir para 8–16 vCPUs (`--workers N`) multiplica o TPS quase linearmente.
-2. **Edge + Worker no mesmo thread (`SO_REUSEPORT`):** colocar o listener HTTP/2 dentro de cada worker elimina a troca de contexto entre edge e worker.
-3. **Disparar replay do WAL após `bind_listener`:** no Cenário 7, os 5 registros foram reenviados no boot antes da porta `18080` abrir, fazendo 2 webhooks iniciais do mock chegarem antes do accept (3/5 `delivered_rcs`). Disparar o replay só após o listener HTTP/2 estar ativo garante 5/5 imediatos.
-4. **Persistência externa de sessões conversacionais 24h e callbacks:** em cluster multi-nó, apoiar `conversations` e `optouts` em **Dragonfly/Valkey** ou **ScyllaDB**.
-5. **Integração na Web UI:** exibir `callback_queue_*`, `clicks`, `billing_*` e `optout_*` no painel Next.js.
+### 9.1 Resultados da Bateria de Cenários Reais (VPS 2 vCPUs)
+
+| Teste | Resultado | Diagnóstico |
+| --- | --- | --- |
+| **1. Latência WAN real (`100 ms` até o RBM, 15 s)** | **`5.231,99 TPS`** (`78.508/78.508` RCS, `0` erros, `p50: 22,58 ms`, `p99: 56,13 ms`, `RSS: 56,91 MB`) | **Aprovado.** O `202 Accepted` pós-WAL desacopla a borda da latência até o RBM. |
+| **2. Throttling / queda RBM (`429=10%`, `503=5%`, 20k)** | `16.663` RCS + **`3.337` fallback SMS** (`0` erros, `0` duplicações) | **Bug encontrado:** `dlq_enqueued == rbm_errors == fallback_sms == 3.337` — a DLQ cai direto para fallback SMS em vez de tentar retry no RBM antes. |
+| **3. Preempção de chat VIP `high` sob flood `batch=32`** | **`VIP_STATUSES={503: 46, 202: 4}`** (`92%` bloqueados) | **Bug encontrado:** `high_ring` prioriza na saída do worker, mas divide o mesmo teto `max_inflight_per_worker` com a campanha na entrada. |
+| **4. Segurança & inputs malformados (`--require-auth`)** | **`11/11 PASS`** (`401` auth/HMAC, `400` JSON/base64, `422` `copy=1025`/`javascript:`, `409` idemp., `404`, `/health=200`) | **Aprovado.** `hmac_invalid: 1`, `duplicate_idempotency: 1`, zero panics. |
+| **5. Webhook de cliente travando `8 s` vs hot path** | **10k normais a `4.029,14 TPS`**, `0` erros, `RSS: 49,00 MB` (`hang_hits: 8`) | **Parcial:** hot path **100% isolado**, mas 1 cliente lento ocupou todos os `8` slots globais do `Semaphore` de callbacks (*head-of-line blocking* entre clientes). |
+| **6. Queda súbita (`SIGKILL`) do SMSC no meio do fallback** | `/health=ok`, mas **`delivered_sms` travou em `252` mesmo após restart** (`sent_sms: 774`) | **Bug crítico:** **522 SMS perdidos silenciosamente** — `SmppClient` não possui `enquire_link`, reconexão automática nem contagem de `sms_failed`. |
+
+### 9.2 Checklist de Bloqueadores e Correções Prioritárias para Go-Live
+
+1. **[Bloqueador] TLS/HTTPS (`rustls`/`tokio-rustls`):** `rbm_pool.rs` ainda usa HTTP/2 plaintext e `callback_dispatcher.rs` recusa `https://`.
+2. **[Bloqueador] OAuth2 no fio:** conectar `OAuthTokenManager` ao header `Authorization: Bearer` em `RbmClientPool::dispatch` e implementar assinatura JWT RSA para service accounts.
+3. **[Crítico] `SmppClient` resiliente:** adicionar heartbeat `enquire_link`, loop de reconexão com backoff em `crates/smpp-client/src/lib.rs`, métrica `sms_failed` e re-enfileiramento quando `submit_sm` falhar (sem incrementar `sent_sms` antes do envio real).
+4. **[Crítico] Reserva de `inflight` para prioridade `high`:** bloquear tráfego `low`/campanha em ~`80%` de `max_inflight_per_worker`, reservando os `20%` finais exclusivamente para atendimento/chat prioritário.
+5. **[Alto] Retry RBM na DLQ antes de fallback SMS:** em `429`/`503`, re-tentar o dispatch RBM com backoff antes de acionar fallback SMS (evita custo desnecessário em oscilações rápidas).
+6. **[Alto] Isolamento por domínio no `ClientCallbackDispatcher`:** semáforo/circuit breaker por host de destino para que um webhook travado não bloqueie callbacks de outros clientes.
+7. **[Médio] WAL com rotação/compactação e replay pós-`bind_listener`:** evita crescimento ilimitado em operação contínua e garante que 100% dos webhooks pós-crash cheguem com a porta HTTP já aberta.
+8. **[Médio] Estado compartilhado multi-nó:** persistir/sincronizar `OptOutRegistry`, janelas de 24 h e `BillingTracker` (Postgres/Dragonfly/ScyllaDB) para escala horizontal com 2+ réplicas.
+
+---
+
+## 10. Próximos Passos Recomendados
+
+1. **Corrigir os 3 bugs críticos da auditoria (Seção 9.2, itens 3, 4 e 5):** `SmppClient` com reconexão + `sms_failed`, reserva de `inflight` para `high_priority`, e retry RBM na DLQ em `429`/`503`.
+2. **Habilitar TLS (`rustls`) + OAuth2 real:** destrava integração direta com endpoints HTTPS de produção.
+3. **Escala de CPU:** todos os testes atuais foram limitados a **2 vCPUs** compartilhados entre `engine-core`, `rbm-mock`, `smpp-mock` e `loadgen`. Isolar os mocks/gerador e subir para 8–16 vCPUs (`--workers N`) multiplica o TPS quase linearmente.
+4. **Edge + Worker no mesmo thread (`SO_REUSEPORT`):** colocar o listener HTTP/2 dentro de cada worker elimina a troca de contexto entre edge e worker.
+5. **Disparar replay do WAL após `bind_listener`:** no Cenário 7, os 5 registros foram reenviados no boot antes da porta `18080` abrir, fazendo 2 webhooks iniciais do mock chegarem antes do accept (3/5 `delivered_rcs`). Disparar o replay só após o listener HTTP/2 estar ativo garante 5/5 imediatos.
+6. **Persistência externa de sessões conversacionais 24h e callbacks:** em cluster multi-nó, apoiar `conversations` e `optouts` em **Dragonfly/Valkey** ou **ScyllaDB**.
+7. **Integração na Web UI:** exibir `callback_queue_*`, `clicks`, `billing_*` e `optout_*` no painel Next.js.
