@@ -4,19 +4,27 @@ CREATE DATABASE IF NOT EXISTS motor_rcs;
 
 CREATE TABLE IF NOT EXISTS motor_rcs.message_events
 (
-    message_id  String,
-    campaign_id LowCardinality(String),
-    client_id   LowCardinality(String),
-    msisdn_hash UInt64,
-    channel     LowCardinality(String),
-    status      LowCardinality(String),
-    latency_us  UInt32,
-    timestamp   DateTime64(3, 'UTC')
+    message_id   String,
+    campaign_id  LowCardinality(String),
+    client_id    LowCardinality(String),
+    msisdn_hash  UInt64,
+    channel      LowCardinality(String),
+    status       LowCardinality(String),
+    billing_type LowCardinality(String) DEFAULT 'single',
+    button_label String DEFAULT '',
+    latency_us   UInt32,
+    timestamp    DateTime64(3, 'UTC')
 )
 ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMMDD(timestamp)
 ORDER BY (campaign_id, timestamp, message_id)
 SETTINGS index_granularity = 8192;
+
+ALTER TABLE motor_rcs.message_events
+    ADD COLUMN IF NOT EXISTS billing_type LowCardinality(String) DEFAULT 'single';
+
+ALTER TABLE motor_rcs.message_events
+    ADD COLUMN IF NOT EXISTS button_label String DEFAULT '';
 
 -- 1) SummingMergeTree for instant counts by (campaign_id, minute, channel, status)
 CREATE TABLE IF NOT EXISTS motor_rcs.campaign_minute_counts
@@ -72,3 +80,29 @@ GROUP BY
     minute,
     channel,
     status;
+
+-- 3) SummingMergeTree for hourly billing rollups by (client_id, hour, channel, status, billing_type)
+CREATE TABLE IF NOT EXISTS motor_rcs.hourly_billing_rollup
+(
+    client_id    LowCardinality(String),
+    hour         DateTime('UTC'),
+    channel      LowCardinality(String),
+    status       LowCardinality(String),
+    billing_type LowCardinality(String),
+    event_count  UInt64
+)
+ENGINE = SummingMergeTree()
+PARTITION BY toYYYYMMDD(hour)
+ORDER BY (client_id, hour, channel, status, billing_type);
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_hourly_billing_rollup
+TO motor_rcs.hourly_billing_rollup
+AS
+SELECT
+    client_id,
+    toStartOfHour(timestamp) AS hour,
+    channel,
+    status,
+    billing_type,
+    toUInt64(1) AS event_count
+FROM motor_rcs.message_events;

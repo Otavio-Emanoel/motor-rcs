@@ -1,6 +1,7 @@
 //! Append-only Write-Ahead Log (WAL) with 64 KB LZ4-compressed blocks and
 //! asynchronous Group Commit (`sync_data` every 5 ms or 500 records).
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,99 @@ use tokio::sync::watch;
 const BLOCK_MAGIC: [u8; 4] = *b"MWAL";
 /// Block header size: magic (4) + uncompressed_len (4) + compressed_len (4) + record_count (4).
 const BLOCK_HEADER_SIZE: usize = 16;
+
+/// Tag prefix marking a pending outbound message record in the WAL.
+pub const WAL_TAG_PENDING: &[u8] = b"P\0";
+/// Tag prefix marking a completed outbound message record in the WAL.
+pub const WAL_TAG_COMPLETED: &[u8] = b"D\0";
+
+/// Uncompleted outbound message recovered during WAL crash replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWalRecord {
+    pub msg_id: String,
+    pub msisdn: String,
+    pub payload: Bytes,
+}
+
+/// Encodes a pending outbound WAL record:
+/// `b"P\0" + msg_id_len(u16 LE) + msg_id + msisdn_len(u16 LE) + msisdn + payload`.
+pub fn encode_pending(msg_id: &str, msisdn: &str, payload: &[u8]) -> Bytes {
+    let msg_id_bytes = msg_id.as_bytes();
+    let msisdn_bytes = msisdn.as_bytes();
+    let msg_id_len = u16::try_from(msg_id_bytes.len())
+        .expect("WAL msg_id length exceeds u16::MAX bytes");
+    let msisdn_len = u16::try_from(msisdn_bytes.len())
+        .expect("WAL msisdn length exceeds u16::MAX bytes");
+
+    let total = WAL_TAG_PENDING.len()
+        + 2
+        + msg_id_bytes.len()
+        + 2
+        + msisdn_bytes.len()
+        + payload.len();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(WAL_TAG_PENDING);
+    buf.extend_from_slice(&msg_id_len.to_le_bytes());
+    buf.extend_from_slice(msg_id_bytes);
+    buf.extend_from_slice(&msisdn_len.to_le_bytes());
+    buf.extend_from_slice(msisdn_bytes);
+    buf.extend_from_slice(payload);
+    Bytes::from(buf)
+}
+
+/// Encodes a completion tombstone record in the WAL:
+/// `b"D\0" + msg_id_len(u16 LE) + msg_id`.
+pub fn encode_completed(msg_id: &str) -> Bytes {
+    let msg_id_bytes = msg_id.as_bytes();
+    let msg_id_len = u16::try_from(msg_id_bytes.len())
+        .expect("WAL msg_id length exceeds u16::MAX bytes");
+
+    let total = WAL_TAG_COMPLETED.len() + 2 + msg_id_bytes.len();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(WAL_TAG_COMPLETED);
+    buf.extend_from_slice(&msg_id_len.to_le_bytes());
+    buf.extend_from_slice(msg_id_bytes);
+    Bytes::from(buf)
+}
+
+fn decode_pending(raw: &[u8]) -> Option<PendingWalRecord> {
+    let rest = raw.strip_prefix(WAL_TAG_PENDING)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let msg_id_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() < msg_id_len + 2 {
+        return None;
+    }
+    let msg_id = std::str::from_utf8(&rest[..msg_id_len]).ok()?.to_string();
+    let rest = &rest[msg_id_len..];
+    let msisdn_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() < msisdn_len {
+        return None;
+    }
+    let msisdn = std::str::from_utf8(&rest[..msisdn_len]).ok()?.to_string();
+    let payload = Bytes::copy_from_slice(&rest[msisdn_len..]);
+    Some(PendingWalRecord {
+        msg_id,
+        msisdn,
+        payload,
+    })
+}
+
+fn decode_completed(raw: &[u8]) -> Option<String> {
+    let rest = raw.strip_prefix(WAL_TAG_COMPLETED)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let msg_id_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() != msg_id_len {
+        return None;
+    }
+    std::str::from_utf8(rest).ok().map(str::to_string)
+}
 
 /// Configuration for [`WalWriter`].
 #[derive(Debug, Clone)]
@@ -505,6 +599,40 @@ impl WalReader {
 
         Ok(records)
     }
+
+    /// Replays framed lifecycle records and returns all uncompleted pending
+    /// records in their original enqueue order. Legacy raw records that do not
+    /// carry a valid pending/completed frame tag are silently ignored.
+    pub fn replay_pending(&mut self) -> io::Result<Vec<PendingWalRecord>> {
+        let records = self.read_all_records()?;
+        let mut pending: HashMap<String, (usize, PendingWalRecord)> = HashMap::new();
+        let mut next_order = 0usize;
+
+        for raw in records {
+            if raw.starts_with(WAL_TAG_PENDING) {
+                if let Some(rec) = decode_pending(&raw) {
+                    let key = rec.msg_id.clone();
+                    match pending.get_mut(&key) {
+                        Some((_, existing)) => {
+                            *existing = rec;
+                        }
+                        None => {
+                            pending.insert(key, (next_order, rec));
+                            next_order += 1;
+                        }
+                    }
+                }
+            } else if raw.starts_with(WAL_TAG_COMPLETED) {
+                if let Some(msg_id) = decode_completed(&raw) {
+                    pending.remove(&msg_id);
+                }
+            }
+        }
+
+        let mut remaining: Vec<(usize, PendingWalRecord)> = pending.into_values().collect();
+        remaining.sort_by_key(|(order, _)| *order);
+        Ok(remaining.into_iter().map(|(_, rec)| rec).collect())
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +735,119 @@ mod tests {
 
         assert!(writer.stats().blocks_written >= 1);
         drop(writer);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn replay_pending_returns_empty_when_all_completed() {
+        let path = temp_wal_path("replay_empty");
+        let config = WalConfig {
+            sync_on_flush: false,
+            ..Default::default()
+        };
+
+        let writer = WalWriter::open(&path, config).unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m1", "+5511999990001", b"payload-1"))
+            .unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m2", "+5511999990002", b"payload-2"))
+            .unwrap();
+        writer.enqueue_bytes(encode_completed("m1")).unwrap();
+        writer.enqueue_bytes(encode_completed("m2")).unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let mut reader = WalReader::open(&path).unwrap();
+        let pending = reader.replay_pending().unwrap();
+        assert!(pending.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn replay_pending_recovers_only_uncompleted_in_order() {
+        let path = temp_wal_path("replay_order");
+        let config = WalConfig {
+            sync_on_flush: false,
+            ..Default::default()
+        };
+
+        let writer = WalWriter::open(&path, config).unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m1", "+5511999990001", b"p1"))
+            .unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m2", "+5511999990002", b"p2"))
+            .unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m3", "+5511999990003", b"p3"))
+            .unwrap();
+        writer.enqueue_bytes(encode_completed("m2")).unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m4", "+5511999990004", b"p4"))
+            .unwrap();
+        writer.enqueue_bytes(encode_completed("m1")).unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let mut reader = WalReader::open(&path).unwrap();
+        let pending = reader.replay_pending().unwrap();
+        assert_eq!(
+            pending,
+            vec![
+                PendingWalRecord {
+                    msg_id: "m3".into(),
+                    msisdn: "+5511999990003".into(),
+                    payload: Bytes::from_static(b"p3"),
+                },
+                PendingWalRecord {
+                    msg_id: "m4".into(),
+                    msisdn: "+5511999990004".into(),
+                    payload: Bytes::from_static(b"p4"),
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn replay_pending_ignores_legacy_raw_records() {
+        let path = temp_wal_path("replay_mixed");
+        let config = WalConfig {
+            sync_on_flush: false,
+            ..Default::default()
+        };
+
+        let writer = WalWriter::open(&path, config).unwrap();
+        writer.enqueue(br#"{"legacy":true,"id":1}"#).unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m1", "+5511999990010", b"hello"))
+            .unwrap();
+        writer.enqueue(b"raw-bytes-not-framed").unwrap();
+        // Truncated record coincidentally starting with WAL_TAG_PENDING must be ignored.
+        writer.enqueue(b"P\0\x05\0a").unwrap();
+        // Non-matching length record coincidentally starting with WAL_TAG_COMPLETED must be ignored.
+        writer.enqueue(b"D\0\x02\0m1extra").unwrap();
+        writer
+            .enqueue_bytes(encode_pending("m2", "+5511999990020", b"world"))
+            .unwrap();
+        writer.enqueue_bytes(encode_completed("m1")).unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        let mut reader = WalReader::open(&path).unwrap();
+        let pending = reader.replay_pending().unwrap();
+        assert_eq!(
+            pending,
+            vec![PendingWalRecord {
+                msg_id: "m2".into(),
+                msisdn: "+5511999990020".into(),
+                payload: Bytes::from_static(b"world"),
+            }]
+        );
 
         let _ = std::fs::remove_file(&path);
     }

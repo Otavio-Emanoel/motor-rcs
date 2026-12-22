@@ -13,6 +13,7 @@ pub struct ClientRecord {
     pub id: String,
     pub rate_limit_tps: i32,
     pub active: bool,
+    pub billing_regime: String,
 }
 
 #[derive(Debug, Clone)]
@@ -23,12 +24,35 @@ pub struct CampaignRecord {
     pub active: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct BrandRecord {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentRecord {
+    pub id: String,
+    pub account_id: String,
+    pub gw_id: String,
+    pub name: String,
+    pub provider: String,
+    pub enabled_fallback: bool,
+    pub sms_sender_id: Option<String>,
+    pub billing_config: String,
+    pub active: bool,
+}
+
 /// Lock-free RAM cache of OLTP entities loaded from PostgreSQL 16.
 pub struct OltpCache {
     pub clients: DashMap<String, ClientRecord>,
     pub api_keys: DashMap<String, String>,
     pub campaigns: DashMap<String, CampaignRecord>,
     pub balances: DashMap<String, i64>,
+    pub brands: DashMap<String, BrandRecord>,
+    pub agents: DashMap<String, AgentRecord>,
 }
 
 impl OltpCache {
@@ -39,6 +63,8 @@ impl OltpCache {
             api_keys: DashMap::new(),
             campaigns: DashMap::new(),
             balances: DashMap::new(),
+            brands: DashMap::new(),
+            agents: DashMap::new(),
         });
         cache.clients.insert(
             "default".into(),
@@ -46,6 +72,7 @@ impl OltpCache {
                 id: "default".into(),
                 rate_limit_tps: 500_000,
                 active: true,
+                billing_regime: "prepaid".into(),
             },
         );
         cache.api_keys.insert("dev-key-default".into(), "default".into());
@@ -59,6 +86,29 @@ impl OltpCache {
             },
         );
         cache.balances.insert("default".into(), 10_000_000);
+        cache.brands.insert(
+            "brand-default".into(),
+            BrandRecord {
+                id: "brand-default".into(),
+                account_id: "default".into(),
+                name: "default".into(),
+                display_name: "Default Brand".into(),
+            },
+        );
+        cache.agents.insert(
+            "agent-default".into(),
+            AgentRecord {
+                id: "agent-default".into(),
+                account_id: "default".into(),
+                gw_id: "agent-default".into(),
+                name: "Default RBM Agent".into(),
+                provider: "rbm".into(),
+                enabled_fallback: true,
+                sms_sender_id: None,
+                billing_config: "conversational".into(),
+                active: true,
+            },
+        );
         cache
     }
 
@@ -75,29 +125,63 @@ impl OltpCache {
             api_keys: DashMap::new(),
             campaigns: DashMap::new(),
             balances: DashMap::new(),
+            brands: DashMap::new(),
+            agents: DashMap::new(),
         });
 
         cache.refresh(&pool).await?;
         Ok((cache, pool))
     }
 
-    /// Reloads clients, API keys, campaigns, and credit balances from Postgres into `DashMap`.
+    /// Reloads clients, API keys, campaigns, credit balances, brands, and agents
+    /// from Postgres into `DashMap`.
     pub async fn refresh(&self, pool: &PgPool) -> anyhow::Result<()> {
-        let client_rows = sqlx::query("SELECT id, rate_limit_tps, active FROM clients")
-            .fetch_all(pool)
-            .await?;
-        for row in client_rows {
-            let id: String = row.get("id");
-            let rate_limit_tps: i32 = row.get("rate_limit_tps");
-            let active: bool = row.get("active");
-            self.clients.insert(
-                id.clone(),
-                ClientRecord {
-                    id,
-                    rate_limit_tps,
-                    active,
-                },
-            );
+        match sqlx::query(
+            "SELECT id, rate_limit_tps, active, COALESCE(billing_regime, 'prepaid') AS billing_regime FROM clients",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(client_rows) => {
+                for row in client_rows {
+                    let id: String = row.get("id");
+                    let rate_limit_tps: i32 = row.get("rate_limit_tps");
+                    let active: bool = row.get("active");
+                    let billing_regime: String = row.get("billing_regime");
+                    self.clients.insert(
+                        id.clone(),
+                        ClientRecord {
+                            id,
+                            rate_limit_tps,
+                            active,
+                            billing_regime,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "clients.billing_regime unavailable; falling back to legacy query"
+                );
+                let client_rows = sqlx::query("SELECT id, rate_limit_tps, active FROM clients")
+                    .fetch_all(pool)
+                    .await?;
+                for row in client_rows {
+                    let id: String = row.get("id");
+                    let rate_limit_tps: i32 = row.get("rate_limit_tps");
+                    let active: bool = row.get("active");
+                    self.clients.insert(
+                        id.clone(),
+                        ClientRecord {
+                            id,
+                            rate_limit_tps,
+                            active,
+                            billing_regime: "prepaid".into(),
+                        },
+                    );
+                }
+            }
         }
 
         let key_rows =
@@ -140,6 +224,72 @@ impl OltpCache {
             self.balances.insert(client_id, balance_units);
         }
 
+        match sqlx::query(
+            "SELECT id, account_id, name, display_name FROM brands WHERE archived_at IS NULL",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(brand_rows) => {
+                for row in brand_rows {
+                    let id: String = row.get("id");
+                    let account_id: String = row.get("account_id");
+                    let name: String = row.get("name");
+                    let display_name: String = row.get("display_name");
+                    self.brands.insert(
+                        id.clone(),
+                        BrandRecord {
+                            id,
+                            account_id,
+                            name,
+                            display_name,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "OLTP brands table unavailable; skipping");
+            }
+        }
+
+        match sqlx::query(
+            "SELECT id, account_id, gw_id, name, provider, enabled_fallback, sms_sender_id, billing_config, (status = 'active' AND archived_at IS NULL) AS active FROM agents",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            Ok(agent_rows) => {
+                for row in agent_rows {
+                    let id: String = row.get("id");
+                    let account_id: String = row.get("account_id");
+                    let gw_id: String = row.get("gw_id");
+                    let name: String = row.get("name");
+                    let provider: String = row.get("provider");
+                    let enabled_fallback: bool = row.get("enabled_fallback");
+                    let sms_sender_id: Option<String> = row.get("sms_sender_id");
+                    let billing_config: String = row.get("billing_config");
+                    let active: bool = row.get("active");
+                    self.agents.insert(
+                        id.clone(),
+                        AgentRecord {
+                            id,
+                            account_id,
+                            gw_id,
+                            name,
+                            provider,
+                            enabled_fallback,
+                            sms_sender_id,
+                            billing_config,
+                            active,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "OLTP agents table unavailable; skipping");
+            }
+        }
+
         Ok(())
     }
 
@@ -147,6 +297,61 @@ impl OltpCache {
     #[inline]
     pub fn resolve_client_by_api_key(&self, api_key: &str) -> Option<String> {
         self.api_keys.get(api_key).map(|v| v.value().clone())
+    }
+
+    /// Authenticates a request in RAM (zero SQL) by checking `api_key` first, then
+    /// `bearer` (stripping an optional `"Bearer "` / `"bearer "` prefix and trimming).
+    /// Returns the `ClientRecord` only if the key resolves to an active client.
+    #[inline]
+    pub fn authenticate_request(
+        &self,
+        api_key: Option<&str>,
+        bearer: Option<&str>,
+    ) -> Option<ClientRecord> {
+        let candidate_key = api_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                bearer.and_then(|raw| {
+                    let trimmed = raw.trim();
+                    let token = if trimmed
+                        .get(..7)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                    {
+                        trimmed[7..].trim()
+                    } else {
+                        trimmed
+                    };
+                    if token.is_empty() {
+                        None
+                    } else {
+                        Some(token)
+                    }
+                })
+            })?;
+
+        let client_id = self.api_keys.get(candidate_key)?;
+        let client = self.clients.get(client_id.value())?;
+        if !client.active {
+            return None;
+        }
+        Some(client.value().clone())
+    }
+
+    /// Returns a snapshot of all cached agent records.
+    pub fn list_agents(&self) -> Vec<AgentRecord> {
+        self.agents
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
+    /// Returns a snapshot of all cached brand records.
+    pub fn list_brands(&self) -> Vec<BrandRecord> {
+        self.brands
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
     }
 
     /// Spawns a periodic background refresh task isolated from the hot path.
@@ -176,5 +381,85 @@ mod tests {
             Some("default".to_string())
         );
         assert_eq!(cache.resolve_client_by_api_key("unknown"), None);
+    }
+
+    #[test]
+    fn authenticate_request_accepts_valid_api_key() {
+        let cache = OltpCache::with_defaults();
+        let client = cache
+            .authenticate_request(Some("dev-key-default"), None)
+            .expect("expected valid client");
+        assert_eq!(client.id, "default");
+        assert_eq!(client.billing_regime, "prepaid");
+        assert!(client.active);
+    }
+
+    #[test]
+    fn authenticate_request_accepts_valid_bearer() {
+        let cache = OltpCache::with_defaults();
+        let c1 = cache
+            .authenticate_request(None, Some("Bearer dev-key-default"))
+            .expect("expected valid Bearer client");
+        assert_eq!(c1.id, "default");
+
+        let c2 = cache
+            .authenticate_request(None, Some("  bearer   dev-key-default  "))
+            .expect("expected valid lowercase bearer client");
+        assert_eq!(c2.id, "default");
+
+        let c3 = cache
+            .authenticate_request(Some("   "), Some("dev-key-default"))
+            .expect("expected fallback to bearer when api_key is blank");
+        assert_eq!(c3.id, "default");
+    }
+
+    #[test]
+    fn authenticate_request_rejects_inactive_client() {
+        let cache = OltpCache::with_defaults();
+        cache.clients.insert(
+            "inactive".into(),
+            ClientRecord {
+                id: "inactive".into(),
+                rate_limit_tps: 100,
+                active: false,
+                billing_regime: "postpaid".into(),
+            },
+        );
+        cache.api_keys.insert("inactive-key".into(), "inactive".into());
+
+        assert!(cache.authenticate_request(Some("inactive-key"), None).is_none());
+        assert!(cache
+            .authenticate_request(None, Some("Bearer inactive-key"))
+            .is_none());
+    }
+
+    #[test]
+    fn authenticate_request_rejects_unknown_key() {
+        let cache = OltpCache::with_defaults();
+        assert!(cache.authenticate_request(Some("unknown"), None).is_none());
+        assert!(cache
+            .authenticate_request(None, Some("Bearer unknown"))
+            .is_none());
+        assert!(cache.authenticate_request(None, None).is_none());
+        assert!(cache
+            .authenticate_request(Some("unknown"), Some("Bearer dev-key-default"))
+            .is_none());
+    }
+
+    #[test]
+    fn default_cache_seeds_brand_and_agent() {
+        let cache = OltpCache::with_defaults();
+        let brands = cache.list_brands();
+        assert_eq!(brands.len(), 1);
+        assert_eq!(brands[0].id, "brand-default");
+        assert_eq!(brands[0].account_id, "default");
+
+        let agents = cache.list_agents();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "agent-default");
+        assert_eq!(agents[0].account_id, "default");
+        assert_eq!(agents[0].gw_id, "agent-default");
+        assert!(agents[0].enabled_fallback);
+        assert!(agents[0].active);
     }
 }
