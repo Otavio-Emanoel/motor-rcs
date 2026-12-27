@@ -10,16 +10,25 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Opt-out audit record stored in [`OptOutRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptOutRecord {
+    #[serde(default = "default_optout_account")]
+    pub account_id: String,
     pub msisdn: String,
     pub reason: String,
     pub created_at_ms: u64,
 }
 
-/// Concurrent in-memory registry of opted-out MSISDNs keyed by `xxh3_64` hash.
+fn default_optout_account() -> String {
+    "default".to_string()
+}
+
+/// Concurrent in-memory registry of opted-out MSISDNs scoped by `(account_hash, msisdn_hash)`
+/// with a global `"*"` wildcard scope for carrier/keyword auto-opt-outs.
 #[derive(Debug)]
 pub struct OptOutRegistry {
-    records: DashMap<u64, OptOutRecord>,
+    records: DashMap<(u64, u64), OptOutRecord>,
 }
+
+const GLOBAL_OPTOUT_SCOPE: &str = "*";
 
 impl Default for OptOutRegistry {
     fn default() -> Self {
@@ -36,6 +45,7 @@ impl OptOutRegistry {
     }
 
     /// Returns `true` if no MSISDNs are currently opted out.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -45,22 +55,37 @@ impl OptOutRegistry {
         self.records.len()
     }
 
-    /// Returns `true` if `msisdn` is currently opted out.
+    /// Returns `true` if `msisdn` is opted out globally or for `"default"`.
     pub fn is_opted_out(&self, msisdn: &str) -> bool {
-        let (key, _) = registry_key(msisdn);
-        self.records.contains_key(&key)
+        self.is_opted_out_for("default", msisdn)
     }
 
-    /// Records an opt-out for `msisdn` with the provided `reason`.
+    /// Returns `true` if `msisdn` is opted out for `account_id` or in the global wildcard scope.
+    pub fn is_opted_out_for(&self, account_id: &str, msisdn: &str) -> bool {
+        let (msisdn_key, _) = registry_key(msisdn);
+        let acct_key = xxh3_64(account_id.as_bytes());
+        let global_key = xxh3_64(GLOBAL_OPTOUT_SCOPE.as_bytes());
+        self.records.contains_key(&(acct_key, msisdn_key))
+            || self.records.contains_key(&(global_key, msisdn_key))
+    }
+
+    /// Records a global/carrier opt-out for `msisdn` (e.g. inbound keyword or unsubscribe webhook).
     pub fn opt_out(&self, msisdn: &str, reason: &str) {
-        let (key, normalized) = registry_key(msisdn);
+        self.opt_out_for(GLOBAL_OPTOUT_SCOPE, msisdn, reason);
+    }
+
+    /// Records a tenant-scoped opt-out for `(account_id, msisdn)`.
+    pub fn opt_out_for(&self, account_id: &str, msisdn: &str, reason: &str) {
+        let (msisdn_key, normalized) = registry_key(msisdn);
+        let acct_key = xxh3_64(account_id.as_bytes());
         let created_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         self.records.insert(
-            key,
+            (acct_key, msisdn_key),
             OptOutRecord {
+                account_id: account_id.to_string(),
                 msisdn: normalized,
                 reason: reason.to_string(),
                 created_at_ms,
@@ -68,16 +93,36 @@ impl OptOutRegistry {
         );
     }
 
-    /// Removes an opt-out for `msisdn`, returning `true` if a record was removed.
+    /// Removes an opt-out for `msisdn` in global/default scope, returning `true` if removed.
     pub fn opt_in(&self, msisdn: &str) -> bool {
-        let (key, _) = registry_key(msisdn);
-        self.records.remove(&key).is_some()
+        let a = self.opt_in_for(GLOBAL_OPTOUT_SCOPE, msisdn);
+        let b = self.opt_in_for("default", msisdn);
+        a || b
+    }
+
+    /// Removes a tenant-scoped opt-out for `(account_id, msisdn)`.
+    pub fn opt_in_for(&self, account_id: &str, msisdn: &str) -> bool {
+        let (msisdn_key, _) = registry_key(msisdn);
+        let acct_key = xxh3_64(account_id.as_bytes());
+        self.records.remove(&(acct_key, msisdn_key)).is_some()
     }
 
     /// Returns a snapshot of all current opt-out records.
     pub fn list(&self) -> Vec<OptOutRecord> {
         self.records
             .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
+    /// Returns only opt-out records belonging to `account_id` (plus global carrier opt-outs).
+    pub fn list_for(&self, account_id: &str) -> Vec<OptOutRecord> {
+        self.records
+            .iter()
+            .filter(|entry| {
+                entry.value().account_id == account_id
+                    || entry.value().account_id == GLOBAL_OPTOUT_SCOPE
+            })
             .map(|entry| entry.value().clone())
             .collect()
     }

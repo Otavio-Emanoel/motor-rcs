@@ -75,12 +75,17 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE INDEX IF NOT EXISTS agents_gw_id_idx ON agents (gw_id);
 
 CREATE TABLE IF NOT EXISTS optouts (
-    msisdn_hash BIGINT PRIMARY KEY,
+    account_id TEXT NOT NULL DEFAULT '*',
+    msisdn_hash BIGINT NOT NULL,
     msisdn TEXT NOT NULL,
     channel TEXT NOT NULL DEFAULT 'rcs',
     reason TEXT NOT NULL DEFAULT 'keyword',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (account_id, msisdn_hash)
 );
+
+ALTER TABLE optouts
+    ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT '*';
 
 CREATE TABLE IF NOT EXISTS billing_entries (
     id TEXT PRIMARY KEY,

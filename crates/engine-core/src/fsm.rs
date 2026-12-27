@@ -1,11 +1,78 @@
 //! Strict Finite State Machine (FSM) for message lifecycle, HMAC-SHA512 webhook
 //! verification, and RCS-to-SMS plain-text sanitization.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
 use timing_wheel::TimerHandle;
+
+/// Send-safe RAII permit tracking live tenant in-flight messages through the full
+/// worker FSM lifecycle (released automatically on delivery, fallback, failure, or error).
+pub struct TenantInflightPermit {
+    counter: Arc<AtomicU64>,
+    units: u64,
+}
+
+impl TenantInflightPermit {
+    /// Atomically acquires `units` permits for `tenant` up to `limit` using read-first DashMap lookup.
+    pub fn try_acquire(
+        map: &dashmap::DashMap<String, Arc<AtomicU64>>,
+        tenant: &str,
+        units: u64,
+        limit: u64,
+    ) -> Option<Self> {
+        if units == 0 {
+            return None;
+        }
+        let counter = if let Some(existing) = map.get(tenant) {
+            Arc::clone(existing.value())
+        } else {
+            Arc::clone(
+                map.entry(tenant.to_string())
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                    .value(),
+            )
+        };
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            let next = cur.saturating_add(units);
+            if next > limit {
+                return None;
+            }
+            if counter
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self { counter, units });
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Splits out a single-unit permit from a multi-unit batch permit (zero atomics).
+    #[inline]
+    pub fn split_one(&mut self) -> Option<Self> {
+        if self.units == 0 {
+            return None;
+        }
+        self.units -= 1;
+        Some(Self {
+            counter: Arc::clone(&self.counter),
+            units: 1,
+        })
+    }
+}
+
+impl Drop for TenantInflightPermit {
+    fn drop(&mut self) {
+        if self.units > 0 {
+            self.counter.fetch_sub(self.units, Ordering::AcqRel);
+        }
+    }
+}
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -30,6 +97,7 @@ pub struct MessageEntry {
     pub timer: Option<TimerHandle>,
     pub wal_seg_idx: u64,
     pub created_at: Instant,
+    pub tenant_permit: Option<TenantInflightPermit>,
 }
 
 /// Outcome of applying an RCS webhook event to the FSM.
@@ -48,6 +116,7 @@ impl MessageEntry {
             timer: None,
             wal_seg_idx: 0,
             created_at: Instant::now(),
+            tenant_permit: None,
         }
     }
 

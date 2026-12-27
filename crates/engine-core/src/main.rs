@@ -397,6 +397,12 @@ async fn main() -> anyhow::Result<()> {
     for w in &state.workers {
         w.shutdown();
     }
+    if let Some(ref leases) = state.credit_leases {
+        let reclaimed = leases.reclaim_all().await;
+        if reclaimed > 0 {
+            tracing::info!(reclaimed, "returned unspent leased credits to backing store");
+        }
+    }
     drop(state);
     Ok(())
 }

@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 /// Billable message category for telecom RBM accounting.
@@ -232,13 +233,22 @@ pub fn settle_account(
     entries
 }
 
-/// Lock-free atomic counters for real-time billing summary telemetry.
+#[derive(Debug, Default)]
+struct AccountBillingCounters {
+    basic: AtomicU64,
+    single: AtomicU64,
+    sessions: AtomicU64,
+    clicks: AtomicU64,
+}
+
+/// Lock-free atomic counters for global and per-tenant real-time billing summary telemetry.
 #[derive(Debug, Default)]
 pub struct BillingTracker {
     pub basic: AtomicU64,
     pub single: AtomicU64,
     pub sessions: AtomicU64,
     pub clicks: AtomicU64,
+    by_account: DashMap<String, AccountBillingCounters>,
 }
 
 impl BillingTracker {
@@ -247,31 +257,69 @@ impl BillingTracker {
         Self::default()
     }
 
-    /// Increments the basic message counter.
+    /// Increments the global basic message counter.
     #[inline]
     pub fn record_basic(&self) {
         self.basic.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increments the single (rich/long/interactive) message counter.
+    /// Increments the global single (rich/long/interactive) message counter.
     #[inline]
     pub fn record_single(&self) {
         self.single.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increments the conversational session counter.
+    /// Increments the global conversational session counter.
     #[inline]
     pub fn record_session(&self) {
         self.sessions.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increments the suggestion/action click counter.
+    /// Increments the global suggestion/action click counter.
     #[inline]
     pub fn record_click(&self) {
         self.clicks.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Increments the counter matching `bt`.
+    /// Increments both global and per-account counters for `bt`.
+    #[inline]
+    pub fn record_classified_for(&self, account_id: &str, bt: BillingType) {
+        self.record_classified(bt);
+        if let Some(entry) = self.by_account.get(account_id) {
+            match bt {
+                BillingType::Basic => entry.basic.fetch_add(1, Ordering::Relaxed),
+                BillingType::Single => entry.single.fetch_add(1, Ordering::Relaxed),
+                BillingType::Session => entry.sessions.fetch_add(1, Ordering::Relaxed),
+            };
+            return;
+        }
+        let entry = self
+            .by_account
+            .entry(account_id.to_string())
+            .or_default();
+        match bt {
+            BillingType::Basic => entry.basic.fetch_add(1, Ordering::Relaxed),
+            BillingType::Single => entry.single.fetch_add(1, Ordering::Relaxed),
+            BillingType::Session => entry.sessions.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// Increments both global and per-account click counters.
+    #[inline]
+    pub fn record_click_for(&self, account_id: &str) {
+        self.record_click();
+        if let Some(entry) = self.by_account.get(account_id) {
+            entry.clicks.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.by_account
+            .entry(account_id.to_string())
+            .or_default()
+            .clicks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments the global counter matching `bt`.
     #[inline]
     pub fn record_classified(&self, bt: BillingType) {
         match bt {
@@ -288,6 +336,30 @@ impl BillingTracker {
         let sessions = self.sessions.load(Ordering::Relaxed);
         let clicks = self.clicks.load(Ordering::Relaxed);
         serde_json::json!({
+            "basic": basic,
+            "single": single,
+            "sessions": sessions,
+            "clicks": clicks,
+        })
+        .to_string()
+    }
+
+    /// Serializes a tenant-scoped snapshot for authenticated `GET /v1/billing/summary` calls.
+    pub fn snapshot_json_for(&self, account_id: &str) -> String {
+        let (basic, single, sessions, clicks) = self
+            .by_account
+            .get(account_id)
+            .map(|e| {
+                (
+                    e.basic.load(Ordering::Relaxed),
+                    e.single.load(Ordering::Relaxed),
+                    e.sessions.load(Ordering::Relaxed),
+                    e.clicks.load(Ordering::Relaxed),
+                )
+            })
+            .unwrap_or((0, 0, 0, 0));
+        serde_json::json!({
+            "account_id": account_id,
             "basic": basic,
             "single": single,
             "sessions": sessions,

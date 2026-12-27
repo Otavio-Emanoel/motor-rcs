@@ -47,14 +47,14 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::WebSocketStream;
 
-use crate::billing::BillingTracker;
+use crate::billing::{BillingRegime, BillingTracker};
 use crate::callback_dispatcher::{ClientCallbackDispatcher, WebhookTarget};
 use crate::capability_cache::NegativeCapabilityCache;
-use crate::credit_lease::{CreditLeaseManager, DebitOutcome};
+use crate::credit_lease::{CreditDebitGuard, CreditLeaseManager};
 use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
 use crate::fallback::{FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
 use crate::fsm::{
-    decode_hmac_signature_hex, make_hmac_template, verify_hmac_sha512_decoded,
+    decode_hmac_signature_hex, make_hmac_template, verify_hmac_sha512_decoded, TenantInflightPermit,
 };
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::oauth::OAuthTokenManager;
@@ -116,7 +116,7 @@ pub struct EngineState {
     pub rate_limit_tps: f64,
     pub max_inflight_per_worker: u64,
     pub max_inflight_per_tenant: u64,
-    pub tenant_inflight: Arc<dashmap::DashMap<String, AtomicU64>>,
+    pub tenant_inflight: Arc<dashmap::DashMap<String, Arc<AtomicU64>>>,
     pub hmac_secret: Vec<u8>,
     pub hmac_template: hmac::Hmac<sha2::Sha512>,
     pub next_msg_seq: AtomicU64,
@@ -369,44 +369,6 @@ fn check_auth(
     }
 }
 
-struct TenantInflightGuard {
-    map: Arc<dashmap::DashMap<String, AtomicU64>>,
-    tenant: String,
-    units: u64,
-}
-
-impl TenantInflightGuard {
-    fn try_acquire(
-        map: &Arc<dashmap::DashMap<String, AtomicU64>>,
-        tenant: &str,
-        units: u64,
-        limit: u64,
-    ) -> Option<Self> {
-        let entry = map
-            .entry(tenant.to_string())
-            .or_insert_with(|| AtomicU64::new(0));
-        let prev = entry.fetch_add(units, Ordering::AcqRel);
-        if prev.saturating_add(units) > limit {
-            entry.fetch_sub(units, Ordering::AcqRel);
-            return None;
-        }
-        drop(entry);
-        Some(Self {
-            map: Arc::clone(map),
-            tenant: tenant.to_string(),
-            units,
-        })
-    }
-}
-
-impl Drop for TenantInflightGuard {
-    fn drop(&mut self) {
-        if let Some(entry) = self.map.get(&self.tenant) {
-            entry.fetch_sub(self.units, Ordering::AcqRel);
-        }
-    }
-}
-
 #[inline]
 fn worker_inflight_stats(workers: &[WorkerHandle]) -> (u64, u64, u64) {
     if workers.is_empty() {
@@ -429,7 +391,7 @@ fn worker_inflight_stats(workers: &[WorkerHandle]) -> (u64, u64, u64) {
 }
 
 #[inline]
-fn worker_can_accept(state: &EngineState, worker_idx: usize, is_high: bool) -> bool {
+fn worker_can_accept_n(state: &EngineState, worker_idx: usize, add: u64, is_high: bool) -> bool {
     let inf = state.workers[worker_idx].inflight();
     let cap = if is_high {
         state.max_inflight_per_worker
@@ -437,7 +399,49 @@ fn worker_can_accept(state: &EngineState, worker_idx: usize, is_high: bool) -> b
         // Reserve top 20% exclusively for high-priority sends and webhooks.
         (state.max_inflight_per_worker.saturating_mul(4) / 5).max(1)
     };
-    inf < cap
+    inf.saturating_add(add) <= cap
+}
+
+#[inline]
+fn worker_can_accept(state: &EngineState, worker_idx: usize, is_high: bool) -> bool {
+    worker_can_accept_n(state, worker_idx, 1, is_high)
+}
+
+async fn try_debit_prepaid_guarded<'a>(
+    state: &'a EngineState,
+    account_id: &str,
+    units: i64,
+) -> Result<Option<CreditDebitGuard<'a>>, Response<Full<Bytes>>> {
+    if !state.enforce_credit_lease {
+        return Ok(None);
+    }
+    let Some(ref mgr) = state.credit_leases else {
+        return Ok(None);
+    };
+    // Only enforce prepaid credit leases for Prepaid billing regimes (never block Postpaid/Invoiced).
+    let regime = state
+        .oltp
+        .clients
+        .get(account_id)
+        .map(|c| billing::parse_regime(&c.billing_regime))
+        .unwrap_or(BillingRegime::Prepaid);
+    if regime != BillingRegime::Prepaid {
+        return Ok(None);
+    }
+    match mgr.try_debit_guarded(account_id, units).await {
+        Some(guard) => Ok(Some(guard)),
+        None => {
+            state
+                .metrics
+                .insufficient_credits
+                .fetch_add(units.max(0) as u64, Ordering::Relaxed);
+            Err(static_response(
+                StatusCode::PAYMENT_REQUIRED,
+                "application/json",
+                INSUFFICIENT_CREDITS_BODY,
+            ))
+        }
+    }
 }
 
 fn is_ready(state: &EngineState) -> (bool, bool, bool, bool, bool) {
@@ -609,17 +613,18 @@ fn parse_rich_send(
     raw: &Bytes,
     msg_id: &str,
     default_account_id: &str,
+    authed: bool,
     oltp: &OltpCache,
-) -> Result<(String, Bytes, Box<SendMessageMeta>, bool), String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|e| format!("invalid_json: {e}"))?;
+) -> Result<(String, Bytes, Box<SendMessageMeta>, bool), (StatusCode, String)> {
+    let v: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("invalid_json: {e}")))?;
 
     let raw_msisdn = v
         .get("msisdn")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing_msisdn".to_string())?;
+        .ok_or_else(|| (StatusCode::UNPROCESSABLE_ENTITY, "missing_msisdn".to_string()))?;
     let msisdn = phone::normalize_msisdn_br(raw_msisdn).unwrap_or_else(|| raw_msisdn.to_string());
 
     let ext_id = v
@@ -640,11 +645,28 @@ fn parse_rich_send(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("camp-default")
         .to_string();
-    let account_id = v
-        .get("account_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(default_account_id)
-        .to_string();
+    // Prevent cross-tenant account_id spoofing when request is authenticated.
+    let account_id = if authed {
+        default_account_id.to_string()
+    } else {
+        v.get("account_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(default_account_id)
+            .to_string()
+    };
+
+    // Enforce agent ownership when authenticated and the referenced agent exists in OLTP cache.
+    let (agent_enabled_fallback, agent_gw_id) = if let Some(agent) = oltp.agents.get(&agent_id) {
+        if authed && agent.account_id != account_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("agent_id {agent_id} does not belong to authenticated account"),
+            ));
+        }
+        (agent.enabled_fallback, agent.gw_id.clone())
+    } else {
+        (true, agent_id.clone())
+    };
     let webhook = v.get("webhook").and_then(parse_webhook_target);
 
     let has_fallback_fields = v.get("fallback_channel").is_some()
@@ -689,12 +711,6 @@ fn parse_rich_send(
         None
     };
 
-    let agent_enabled_fallback = oltp
-        .agents
-        .get(&agent_id)
-        .map(|a| a.enabled_fallback)
-        .unwrap_or(true);
-
     let has_canonical = v.get("type").is_some()
         || v.get("card").is_some()
         || v.get("carousel").is_some()
@@ -702,16 +718,20 @@ fn parse_rich_send(
         || v.get("suggestions").is_some();
 
     let (out_payload, billing_type, is_plain_text, text_len) = if has_canonical {
-        let canonical: CanonicalMessage =
-            serde_json::from_value(v).map_err(|e| format!("invalid_canonical_message: {e}"))?;
-        let mut translated =
-            rbm_payload::translate_to_rbm(msg_id, &canonical).map_err(|e| e.to_string())?;
+        let canonical: CanonicalMessage = serde_json::from_value(v).map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("invalid_canonical_message: {e}"),
+            )
+        })?;
+        let mut translated = rbm_payload::translate_to_rbm(msg_id, &canonical)
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
         if let Some(obj) = translated.as_object_mut() {
             obj.insert("msisdn".to_string(), serde_json::json!(msisdn));
         }
         let payload_bytes = serde_json::to_vec(&translated)
             .map(Bytes::from)
-            .map_err(|e| format!("serialize_error: {e}"))?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize_error: {e}")))?;
 
         let has_suggestions = canonical
             .suggestions
@@ -752,6 +772,7 @@ fn parse_rich_send(
     let meta = Box::new(SendMessageMeta {
         account_id,
         agent_id,
+        agent_gw_id,
         campaign_id,
         ext_id,
         webhook,
@@ -985,20 +1006,30 @@ async fn handle_http(
             ))
         }
         (&Method::GET, "/v1/billing/summary") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let summary = match authed_client.as_deref() {
+                Some(acct) => state.billing.snapshot_json_for(acct),
+                None => state.billing.snapshot_json(),
+            };
             Ok(cors_response(
                 StatusCode::OK,
                 "application/json",
-                Bytes::from(state.billing.snapshot_json()),
+                Bytes::from(summary),
             ))
         }
         (&Method::GET, "/v1/optouts") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
-            let json = serde_json::to_vec(&state.optouts.list()).unwrap_or_else(|_| b"[]".to_vec());
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let list = match authed_client.as_deref() {
+                Some(acct) => state.optouts.list_for(acct),
+                None => state.optouts.list(),
+            };
+            let json = serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec());
             Ok(cors_response(
                 StatusCode::OK,
                 "application/json",
@@ -1006,9 +1037,10 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/optouts") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
             let body_bytes =
                 match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
                     Ok(b) => b,
@@ -1037,7 +1069,10 @@ async fn handle_http(
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("manual");
-            state.optouts.opt_out(msisdn, reason);
+            match authed_client.as_deref() {
+                Some(acct) => state.optouts.opt_out_for(acct, msisdn, reason),
+                None => state.optouts.opt_out(msisdn, reason),
+            }
             Ok(static_response(
                 StatusCode::OK,
                 "application/json",
@@ -1045,9 +1080,10 @@ async fn handle_http(
             ))
         }
         (&Method::DELETE, "/v1/optouts") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
             let body_bytes =
                 match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
                     Ok(b) => b,
@@ -1072,7 +1108,10 @@ async fn handle_http(
                     BAD_REQUEST_BODY,
                 ));
             };
-            let removed = state.optouts.opt_in(msisdn);
+            let removed = match authed_client.as_deref() {
+                Some(acct) => state.optouts.opt_in_for(acct, msisdn),
+                None => state.optouts.opt_in(msisdn),
+            };
             Ok(cors_response(
                 StatusCode::OK,
                 "application/json",
@@ -1080,13 +1119,15 @@ async fn handle_http(
             ))
         }
         (&Method::GET, "/v1/agents") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
             let agents: Vec<serde_json::Value> = state
                 .oltp
                 .list_agents()
                 .into_iter()
+                .filter(|a| authed_client.as_deref().is_none_or(|cid| a.account_id == cid))
                 .map(|a| {
                     serde_json::json!({
                         "id": a.id,
@@ -1109,13 +1150,15 @@ async fn handle_http(
             ))
         }
         (&Method::GET, "/v1/brands") => {
-            if let Err(resp) = check_auth(req.headers(), &state) {
-                return Ok(resp);
-            }
+            let authed_client = match check_auth(req.headers(), &state) {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
             let brands: Vec<serde_json::Value> = state
                 .oltp
                 .list_brands()
                 .into_iter()
+                .filter(|b| authed_client.as_deref().is_none_or(|cid| b.account_id == cid))
                 .map(|b| {
                     serde_json::json!({
                         "id": b.id,
@@ -1199,6 +1242,7 @@ async fn handle_http(
                 payload: body_bytes,
                 meta: None,
                 idem_hash: None,
+                tenant_permit: None,
                 wal_ack: tx,
             };
 
@@ -1585,8 +1629,13 @@ async fn handle_http(
                 Ok(c) => c,
                 Err(resp) => return Ok(resp),
             };
+            let is_authed = authed_client.is_some();
             let default_account = authed_client.as_deref().unwrap_or("default");
             let x_priority_high = is_high_priority_header(req.headers());
+            let batch_idem_hash = req
+                .headers()
+                .get("idempotency-key")
+                .map(|v| RotatingIdempotencyFilter::hash_key(v.as_bytes()));
             let sample = (state.next_msg_seq.load(Ordering::Relaxed) & 63) == 0;
             let t0 = if sample { Some(Instant::now()) } else { None };
             let body_bytes =
@@ -1630,13 +1679,13 @@ async fn handle_http(
                         let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
                         format!("msg-{seq}")
                     });
-                    let line_bytes = body_bytes.slice_ref(line);
+                    let line_bytes = Bytes::copy_from_slice(line);
                     let Ok((msisdn, out_payload, meta, _high_prio)) =
-                        parse_rich_send(&line_bytes, &msg_id, default_account, &state.oltp)
+                        parse_rich_send(&line_bytes, &msg_id, default_account, is_authed, &state.oltp)
                     else {
                         continue;
                     };
-                    if check_optouts && state.optouts.is_opted_out(&msisdn) {
+                    if check_optouts && state.optouts.is_opted_out_for(default_account, &msisdn) {
                         state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -1647,6 +1696,7 @@ async fn handle_http(
                         payload: out_payload,
                         meta: Some(meta),
                         idem_hash: None,
+                        tenant_permit: None,
                     });
                     total_msgs += 1;
                 } else {
@@ -1654,7 +1704,7 @@ async fn handle_http(
                         continue;
                     };
                     let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
-                    if check_optouts && state.optouts.is_opted_out(&msisdn) {
+                    if check_optouts && state.optouts.is_opted_out_for(default_account, &msisdn) {
                         state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -1663,12 +1713,14 @@ async fn handle_http(
                         format!("msg-{seq}")
                     });
                     let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
+                    // Copy line bytes so individual FSM entries do not pin the multi-MB batch buffer.
                     per_worker[worker_idx].push(BatchMessage {
                         msg_id,
                         msisdn,
-                        payload: body_bytes.slice_ref(line),
+                        payload: Bytes::copy_from_slice(line),
                         meta: None,
                         idem_hash: None,
+                        tenant_permit: None,
                     });
                     total_msgs += 1;
                 }
@@ -1682,7 +1734,58 @@ async fn handle_http(
                 ));
             }
 
-            let Some(_tenant_guard) = TenantInflightGuard::try_acquire(
+            // Enforce per-tenant TPS rate limit across batch size before any state mutation.
+            let edge_divisor = state.edge_threads.max(1) as f64;
+            let tenant_tps = state
+                .oltp
+                .clients
+                .get(default_account)
+                .map(|c| c.rate_limit_tps.max(1) as f64)
+                .unwrap_or(state.rate_limit_tps);
+            let effective_tps = (tenant_tps.min(state.rate_limit_tps) / edge_divisor).max(1.0);
+            let effective_burst = (tenant_tps.min(state.rate_limit_burst) / edge_divisor).max(1.0);
+            let allowed = LOCAL_LIMITER.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let limiter = opt.get_or_insert_with(|| {
+                    ThreadLocalRateLimiter::new(state.rate_limit_burst, state.rate_limit_tps)
+                });
+                limiter.allow_cost_with_rate(
+                    default_account.as_bytes(),
+                    total_msgs as f64,
+                    effective_burst,
+                    effective_tps,
+                )
+            });
+            if !allowed {
+                state
+                    .metrics
+                    .rate_limited
+                    .fetch_add(total_msgs as u64, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "application/json",
+                    RATE_LIMIT_BODY,
+                ));
+            }
+
+            // Pre-validate backpressure across ALL target workers BEFORE debiting credits or enqueueing.
+            for (worker_idx, items) in per_worker.iter().enumerate() {
+                if !items.is_empty()
+                    && !worker_can_accept_n(&state, worker_idx, items.len() as u64, x_priority_high)
+                {
+                    state
+                        .metrics
+                        .ring_full
+                        .fetch_add(total_msgs as u64, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "application/json",
+                        OVERLOADED_BODY,
+                    ));
+                }
+            }
+
+            let Some(mut batch_tenant_permit) = TenantInflightPermit::try_acquire(
                 &state.tenant_inflight,
                 default_account,
                 total_msgs as u64,
@@ -1699,38 +1802,39 @@ async fn handle_http(
                 ));
             };
 
-            if state.enforce_credit_lease {
-                if let Some(ref mgr) = state.credit_leases {
-                    if mgr
-                        .try_debit_with_refill(default_account, total_msgs as i64)
-                        .await
-                        == DebitOutcome::Denied
-                    {
+            let credit_guard =
+                match try_debit_prepaid_guarded(&state, default_account, total_msgs as i64).await {
+                    Ok(g) => g,
+                    Err(resp) => return Ok(resp),
+                };
+
+            let idem_guard = if let Some(h) = batch_idem_hash {
+                match state.idempotency.reserve_hash(h) {
+                    Some(g) => Some(g),
+                    None => {
                         state
                             .metrics
-                            .insufficient_credits
-                            .fetch_add(total_msgs as u64, Ordering::Relaxed);
+                            .duplicate_idempotency
+                            .fetch_add(1, Ordering::Relaxed);
                         return Ok(static_response(
-                            StatusCode::PAYMENT_REQUIRED,
+                            StatusCode::CONFLICT,
                             "application/json",
-                            INSUFFICIENT_CREDITS_BODY,
+                            DUPLICATE_BODY,
                         ));
                     }
                 }
-            }
+            } else {
+                None
+            };
 
             let mut acks = Vec::with_capacity(num_workers);
-            for (worker_idx, items) in per_worker.into_iter().enumerate() {
+            for (worker_idx, mut items) in per_worker.into_iter().enumerate() {
                 if items.is_empty() {
                     continue;
                 }
-                if !worker_can_accept(&state, worker_idx, x_priority_high) {
-                    state.metrics.ring_full.fetch_add(items.len() as u64, Ordering::Relaxed);
-                    return Ok(static_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "application/json",
-                        OVERLOADED_BODY,
-                    ));
+                let item_count = items.len() as u64;
+                for item in &mut items {
+                    item.tenant_permit = batch_tenant_permit.split_one();
                 }
                 let (tx, rx) = oneshot::channel();
                 let cmd = WorkerCommand::SendBatch { items, wal_ack: tx };
@@ -1740,7 +1844,8 @@ async fn handle_http(
                     state.workers[worker_idx].try_enqueue(cmd)
                 };
                 if enqueue_res.is_err() {
-                    state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                    state.metrics.ring_full.fetch_add(item_count, Ordering::Relaxed);
+                    // Dropping credit_guard & idem_guard automatically refunds/rolls back.
                     return Ok(static_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "application/json",
@@ -1758,6 +1863,12 @@ async fn handle_http(
             }
 
             if all_ok {
+                if let Some(g) = credit_guard {
+                    g.commit();
+                }
+                if let Some(g) = idem_guard {
+                    g.commit();
+                }
                 if let Some(start) = t0 {
                     let us = start.elapsed().as_micros().clamp(1, 60_000_000) as u64;
                     if let Ok(mut h) = state.latency_hist.try_lock() {
@@ -1795,22 +1906,13 @@ async fn handle_http(
                 Ok(c) => c,
                 Err(resp) => return Ok(resp),
             };
+            let is_authed = resolved_client.is_some();
             let x_priority_high = is_high_priority_header(req.headers());
-            let mut idem_hash: Option<u128> = None;
-            if let Some(idem_key) = req.headers().get("idempotency-key") {
-                idem_hash = Some(RotatingIdempotencyFilter::hash_key(idem_key.as_bytes()));
-                if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
-                    state
-                        .metrics
-                        .duplicate_idempotency
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Ok(static_response(
-                        StatusCode::CONFLICT,
-                        "application/json",
-                        DUPLICATE_BODY,
-                    ));
-                }
-            }
+            // Compute hash upfront without reserving yet so 429/400/422/503/402 never poison retries.
+            let idem_hash = req
+                .headers()
+                .get("idempotency-key")
+                .map(|v| RotatingIdempotencyFilter::hash_key(v.as_bytes()));
 
             let default_account = resolved_client.as_deref().unwrap_or("default");
             let client_id: &[u8] = default_account.as_bytes();
@@ -1852,14 +1954,14 @@ async fn handle_http(
                 let msg_id = extract_json_str(&body_bytes, b"\"id\"")
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("msg-{seq}"));
-                match parse_rich_send(&body_bytes, &msg_id, default_account, &state.oltp) {
+                match parse_rich_send(&body_bytes, &msg_id, default_account, is_authed, &state.oltp) {
                     Ok((msisdn, out_payload, meta, high_prio)) => {
                         (msg_id, msisdn, out_payload, Some(meta), high_prio)
                     }
-                    Err(err) => {
+                    Err((status, err)) => {
                         let err_json = serde_json::json!({ "error": err }).to_string();
                         return Ok(cors_response(
-                            StatusCode::UNPROCESSABLE_ENTITY,
+                            status,
                             "application/json",
                             Bytes::from(err_json),
                         ));
@@ -1884,7 +1986,7 @@ async fn handle_http(
                 (msg_id, msisdn, body_bytes, None, false)
             };
 
-            if !state.optouts.is_empty() && state.optouts.is_opted_out(&msisdn) {
+            if !state.optouts.is_empty() && state.optouts.is_opted_out_for(default_account, &msisdn) {
                 state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1903,7 +2005,7 @@ async fn handle_http(
                     OVERLOADED_BODY,
                 ));
             }
-            let Some(_tenant_guard) = TenantInflightGuard::try_acquire(
+            let Some(tenant_permit) = TenantInflightPermit::try_acquire(
                 &state.tenant_inflight,
                 default_account,
                 1,
@@ -1919,21 +2021,33 @@ async fn handle_http(
                     TENANT_INFLIGHT_BODY,
                 ));
             };
-            if state.enforce_credit_lease {
-                if let Some(ref mgr) = state.credit_leases {
-                    if mgr.try_debit_with_refill(default_account, 1).await == DebitOutcome::Denied {
+
+            let credit_guard =
+                match try_debit_prepaid_guarded(&state, default_account, 1).await {
+                    Ok(g) => g,
+                    Err(resp) => return Ok(resp),
+                };
+
+            // Reserve idempotency key AFTER all pre-WAL validations/rate-limit/backpressure/credit checks.
+            let idem_guard = if let Some(h) = idem_hash {
+                match state.idempotency.reserve_hash(h) {
+                    Some(g) => Some(g),
+                    None => {
                         state
                             .metrics
-                            .insufficient_credits
+                            .duplicate_idempotency
                             .fetch_add(1, Ordering::Relaxed);
                         return Ok(static_response(
-                            StatusCode::PAYMENT_REQUIRED,
+                            StatusCode::CONFLICT,
                             "application/json",
-                            INSUFFICIENT_CREDITS_BODY,
+                            DUPLICATE_BODY,
                         ));
                     }
                 }
-            }
+            } else {
+                None
+            };
+
             let (tx, rx) = oneshot::channel();
             let cmd = WorkerCommand::SendMessage {
                 msg_id,
@@ -1941,6 +2055,7 @@ async fn handle_http(
                 payload: out_payload,
                 meta,
                 idem_hash,
+                tenant_permit: Some(tenant_permit),
                 wal_ack: tx,
             };
 
@@ -1960,6 +2075,12 @@ async fn handle_http(
 
             match rx.await {
                 Ok(Ok(())) => {
+                    if let Some(g) = credit_guard {
+                        g.commit();
+                    }
+                    if let Some(g) = idem_guard {
+                        g.commit();
+                    }
                     if let Some(start) = t0 {
                         let us = start.elapsed().as_micros().clamp(1, 60_000_000) as u64;
                         if let Ok(mut h) = state.latency_hist.try_lock() {

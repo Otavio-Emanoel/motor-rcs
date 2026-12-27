@@ -98,10 +98,13 @@ impl ConversationRouter {
 
     /// Resolves the most appropriate outbound owner for an inbound event.
     ///
-    /// Searches recent outbounds for `msisdn_hash` (most recent first):
-    /// 1. Matching `agent_gw_id` AND `webhook.is_some()`.
-    /// 2. Matching `agent_gw_id`.
-    /// 3. Any entry with `webhook.is_some()`.
+    /// When `agent_gw_id` is `Some(gw)`:
+    /// 1. Matching `agent_id == gw` AND `webhook.is_some()`.
+    /// 2. Matching `agent_id == gw`.
+    /// Never leaks inbound replies to a different agent/tenant when `agent_gw_id` is specified.
+    ///
+    /// When `agent_gw_id` is `None`:
+    /// 3. Most recent entry with `webhook.is_some()`.
     /// 4. Most recent entry overall.
     pub fn resolve_inbound_owner(
         &self,
@@ -121,9 +124,7 @@ impl ConversationRouter {
             {
                 return Some(ctx);
             }
-            if let Some(ctx) = history.iter().rev().find(|ctx| ctx.agent_id == gw) {
-                return Some(ctx);
-            }
+            return history.iter().rev().find(|ctx| ctx.agent_id == gw);
         }
 
         if let Some(ctx) = history.iter().rev().find(|ctx| ctx.webhook.is_some()) {
@@ -182,9 +183,10 @@ mod tests {
         let other = router.resolve_inbound_owner(hash, Some("agent-other")).unwrap();
         assert_eq!(other.account_id, "acct-c");
 
-        // Pass 3: unknown agent falls back to most recent with webhook -> acct-c (m3).
-        let fallback_wh = router.resolve_inbound_owner(hash, Some("agent-missing")).unwrap();
-        assert_eq!(fallback_wh.account_id, "acct-c");
+        // Unknown agent must NOT leak inbound MO messages to another tenant's webhook.
+        assert!(router
+            .resolve_inbound_owner(hash, Some("agent-missing"))
+            .is_none());
 
         // No agent specified -> most recent with webhook -> acct-c (m3).
         let no_agent = router.resolve_inbound_owner(hash, None).unwrap();

@@ -31,7 +31,9 @@ use crate::conversation_router::{ConversationRouter, OutboundContext, MAX_HISTOR
 use crate::demo::DemoEventBus;
 use crate::dlq::{DeadLetterQueue, DlqItem};
 use crate::fallback::{self, FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
-use crate::fsm::{rcs_payload_to_sms_text, MessageEntry, MessageState, WebhookOutcome};
+use crate::fsm::{
+    rcs_payload_to_sms_text, MessageEntry, MessageState, TenantInflightPermit, WebhookOutcome,
+};
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::phone::{self, OptOutRegistry};
 use crate::rbm_pool::{RbmClientPool, RbmOutcome};
@@ -53,6 +55,7 @@ pub enum RbmWebhookEvent {
 pub struct SendMessageMeta {
     pub account_id: String,
     pub agent_id: String,
+    pub agent_gw_id: String,
     pub campaign_id: String,
     pub ext_id: Option<String>,
     pub webhook: Option<WebhookTarget>,
@@ -71,6 +74,7 @@ pub struct BatchMessage {
     pub payload: Bytes,
     pub meta: Option<Box<SendMessageMeta>>,
     pub idem_hash: Option<u128>,
+    pub tenant_permit: Option<TenantInflightPermit>,
 }
 
 /// Action button click event payload (boxed inside [`WorkerCommand`] to keep ring slots small).
@@ -90,6 +94,7 @@ pub enum WorkerCommand {
         payload: Bytes,
         meta: Option<Box<SendMessageMeta>>,
         idem_hash: Option<u128>,
+        tenant_permit: Option<TenantInflightPermit>,
         wal_ack: oneshot::Sender<Result<(), ()>>,
     },
     SendBatch {
@@ -309,7 +314,7 @@ pub struct WorkerConfig {
     pub server_ready: Option<watch::Receiver<bool>>,
     pub wal_replay_remaining: Option<Arc<AtomicU64>>,
     pub smpp_connected: Option<Arc<AtomicBool>>,
-    pub tenant_inflight: Option<Arc<dashmap::DashMap<String, AtomicU64>>>,
+    pub tenant_inflight: Option<Arc<dashmap::DashMap<String, Arc<AtomicU64>>>>,
 }
 
 /// Spawns `num_workers` OS threads pinned to available CPU cores.
@@ -1280,6 +1285,7 @@ async fn run_worker_loop(
         payload: Bytes,
         meta: Option<Box<SendMessageMeta>>,
         idem_hash: Option<u128>,
+        tenant_permit: Option<TenantInflightPermit>,
         wal_ack: Option<oneshot::Sender<Result<(), ()>>>,
         batch_ack: Option<Arc<BatchAck>>,
     }
@@ -1462,6 +1468,7 @@ async fn run_worker_loop(
                     payload,
                     meta,
                     idem_hash,
+                    tenant_permit,
                     wal_ack,
                 }) => {
                     send_batch.push(PendingSend {
@@ -1470,6 +1477,7 @@ async fn run_worker_loop(
                         payload,
                         meta,
                         idem_hash,
+                        tenant_permit,
                         wal_ack: Some(wal_ack),
                         batch_ack: None,
                     });
@@ -1487,6 +1495,7 @@ async fn run_worker_loop(
                             payload: item.payload,
                             meta: item.meta,
                             idem_hash: item.idem_hash,
+                            tenant_permit: item.tenant_permit,
                             wal_ack: None,
                             batch_ack: Some(Arc::clone(&ack)),
                         });
@@ -1503,9 +1512,21 @@ async fn run_worker_loop(
                         .record(enqueued_at.elapsed().as_micros() as u64);
                     let mut st = local_state.borrow_mut();
                     let new_session = st.handle_user_message(msisdn_hash);
-                    st.billing.record_basic();
+                    let owner_ctx = if !st.conversation_router.is_empty() {
+                        st.conversation_router
+                            .resolve_inbound_owner(msisdn_hash, agent_id.as_deref())
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    let owner_acct = owner_ctx
+                        .as_ref()
+                        .map(|c| c.account_id.as_str())
+                        .unwrap_or("default");
+                    st.billing.record_classified_for(owner_acct, BillingType::Basic);
                     if new_session {
-                        st.billing.record_session();
+                        st.billing
+                            .record_classified_for(owner_acct, BillingType::Session);
                     }
                     if let Some(msisdn_known) = st.msisdn_by_hash.get(&msisdn_hash).cloned() {
                         st.capability_cache.invalidate(&msisdn_known);
@@ -1520,31 +1541,24 @@ async fn run_worker_loop(
                             }
                         }
                     }
-                    if !st.conversation_router.is_empty() {
-                        if let Some(ctx) = st
-                            .conversation_router
-                            .resolve_inbound_owner(msisdn_hash, agent_id.as_deref())
-                        {
-                            if let Some(wh) = ctx.webhook.clone() {
-                                let msg_id = ctx.msg_id.clone();
-                                let ext_id = ctx.ext_id.clone();
-                                let msisdn = st
-                                    .msisdn_by_hash
-                                    .get(&msisdn_hash)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                st.emit_client_callback(
-                                    &wh,
-                                    "message",
-                                    &msg_id,
-                                    &msisdn,
-                                    "received",
-                                    ext_id,
-                                    text,
-                                    None,
-                                    None,
-                                );
-                            }
+                    if let Some(ctx) = owner_ctx {
+                        if let Some(wh) = ctx.webhook {
+                            let msisdn = st
+                                .msisdn_by_hash
+                                .get(&msisdn_hash)
+                                .cloned()
+                                .unwrap_or_default();
+                            st.emit_client_callback(
+                                &wh,
+                                "message",
+                                &ctx.msg_id,
+                                &msisdn,
+                                "received",
+                                ctx.ext_id,
+                                text,
+                                None,
+                                None,
+                            );
                         }
                     }
                 }
@@ -1561,7 +1575,14 @@ async fn run_worker_loop(
                         .record(enqueued_at.elapsed().as_micros() as u64);
                     let mut st = local_state.borrow_mut();
                     st.metrics.clicks.fetch_add(1, Ordering::Relaxed);
-                    st.billing.record_click();
+                    let click_acct = st
+                        .get_msg_meta(&msg_id)
+                        .map(|m| m.account_id.clone());
+                    if let Some(ref acct) = click_acct {
+                        st.billing.record_click_for(acct);
+                    } else {
+                        st.billing.record_click_for("default");
+                    }
 
                     let mut msisdn_opt: Option<String> = None;
                     let mut cancel_timer = None;
@@ -1699,7 +1720,7 @@ async fn run_worker_loop(
                             };
                             if is_delivered {
                                 st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
-                                let billing_type = if has_meta {
+                                let (billing_type, acct_opt) = if has_meta {
                                     if let Some(meta) = st.get_msg_meta(&msg_id).cloned() {
                                         if let Some(ref wh) = meta.webhook {
                                             st.emit_client_callback(
@@ -1717,14 +1738,17 @@ async fn run_worker_loop(
                                         } else if !msg_id.starts_with("demo-") {
                                             st.remove_msg_meta(&msg_id);
                                         }
-                                        meta.billing_type
+                                        (meta.billing_type, Some(meta.account_id))
                                     } else {
-                                        BillingType::Single
+                                        (BillingType::Single, None)
                                     }
                                 } else {
-                                    BillingType::Single
+                                    (BillingType::Single, None)
                                 };
-                                st.billing.record_classified(billing_type);
+                                match acct_opt {
+                                    Some(ref acct) => st.billing.record_classified_for(acct, billing_type),
+                                    None => st.billing.record_classified_for("default", billing_type),
+                                }
                                 if !msisdn_copy.is_empty() {
                                     st.capability_cache.invalidate(&msisdn_copy);
                                 }
@@ -1871,6 +1895,7 @@ async fn run_worker_loop(
                     payload,
                     meta,
                     idem_hash: _,
+                    tenant_permit,
                     wal_ack,
                     batch_ack,
                 } in committed_batch.drain(..)
@@ -1890,6 +1915,7 @@ async fn run_worker_loop(
                             st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
                             let mut entry = MessageEntry::new(msisdn.clone(), payload.clone());
                             entry.wal_seg_idx = seg_idx;
+                            entry.tenant_permit = tenant_permit;
                             st.fsm.insert(msg_id.clone(), entry);
                             if let Some(meta_box) = meta {
                                 let h = xxh3_64(msisdn.as_bytes());
@@ -1899,7 +1925,7 @@ async fn run_worker_loop(
                                     OutboundContext {
                                         msg_id: msg_id.clone(),
                                         account_id: meta_box.account_id.clone(),
-                                        agent_id: meta_box.agent_id.clone(),
+                                        agent_id: meta_box.agent_gw_id.clone(),
                                         campaign_id: meta_box.campaign_id.clone(),
                                         ext_id: meta_box.ext_id.clone(),
                                         webhook: meta_box.webhook.clone(),
