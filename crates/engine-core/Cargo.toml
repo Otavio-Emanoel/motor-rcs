@@ -30,6 +30,7 @@ unicode-segmentation = { workspace = true }
 mimalloc = { workspace = true }
 rustc-hash = { workspace = true }
 memchr = { workspace = true }
+libc = { workspace = true }
 sqlx = { workspace = true }
 dashmap = { workspace = true }
 hdrhistogram = { workspace = true }

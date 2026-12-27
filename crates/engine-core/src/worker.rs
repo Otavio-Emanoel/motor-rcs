@@ -309,6 +309,7 @@ pub struct WorkerHandle {
     parked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
+    wal_handle: Arc<OnceLock<Arc<WalWriter>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -343,6 +344,15 @@ impl WorkerHandle {
     #[inline]
     pub fn inflight(&self) -> u64 {
         self.inflight.load(Ordering::Relaxed)
+    }
+
+    /// Returns a lock-free snapshot of this worker's WAL statistics (zeroed until WAL opens).
+    #[inline]
+    pub fn wal_stats(&self) -> wal::WalStats {
+        self.wal_handle
+            .get()
+            .map(|w| w.stats())
+            .unwrap_or_default()
     }
 
     pub fn shutdown(&self) {
@@ -417,6 +427,7 @@ pub fn spawn_workers(
         let parked = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(AtomicU64::new(0));
+        let wal_handle = Arc::new(OnceLock::new());
 
         let w_high_ring = Arc::clone(&high_ring);
         let w_low_ring = Arc::clone(&low_ring);
@@ -424,6 +435,7 @@ pub fn spawn_workers(
         let w_parked = Arc::clone(&parked);
         let w_shutdown = Arc::clone(&shutdown);
         let w_inflight = Arc::clone(&inflight);
+        let w_wal_handle = Arc::clone(&wal_handle);
         let w_metrics = Arc::clone(&metrics);
         let w_config = config.clone();
 
@@ -457,6 +469,7 @@ pub fn spawn_workers(
                     w_parked,
                     w_shutdown,
                     w_inflight,
+                    w_wal_handle,
                     w_metrics,
                 )));
             })?;
@@ -469,6 +482,7 @@ pub fn spawn_workers(
             parked,
             shutdown,
             inflight,
+            wal_handle,
             thread: Some(thread),
         });
     }
@@ -1335,6 +1349,7 @@ async fn run_worker_loop(
     parked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
+    wal_handle: Arc<OnceLock<Arc<WalWriter>>>,
     metrics: Arc<EngineMetrics>,
 ) {
     let wal_path = config.wal_dir.join(format!("worker_{worker_id}.wal"));
@@ -1389,6 +1404,7 @@ async fn run_worker_loop(
             return;
         }
     };
+    let _ = wal_handle.set(Arc::clone(&wal));
 
     let rbm_endpoint = config
         .rbm_endpoint

@@ -482,92 +482,280 @@ fn is_ready(state: &EngineState) -> (bool, bool, bool, bool, bool) {
     (ready, draining, wal_done, smpp_ok, oauth_ok)
 }
 
+#[inline]
+fn aggregate_wal_stats(workers: &[WorkerHandle]) -> wal::WalStats {
+    let mut agg = wal::WalStats::default();
+    for w in workers {
+        let s = w.wal_stats();
+        agg.records_written = agg.records_written.saturating_add(s.records_written);
+        agg.blocks_written = agg.blocks_written.saturating_add(s.blocks_written);
+        agg.raw_bytes_written = agg.raw_bytes_written.saturating_add(s.raw_bytes_written);
+        agg.compressed_bytes_written = agg
+            .compressed_bytes_written
+            .saturating_add(s.compressed_bytes_written);
+        agg.fsync_count = agg.fsync_count.saturating_add(s.fsync_count);
+        agg.salvaged_tail_blocks = agg
+            .salvaged_tail_blocks
+            .saturating_add(s.salvaged_tail_blocks);
+        agg.segments_rotated = agg.segments_rotated.saturating_add(s.segments_rotated);
+        agg.segments_pruned = agg.segments_pruned.saturating_add(s.segments_pruned);
+    }
+    agg
+}
+
+struct LatencySnapshot {
+    samples: u64,
+    sum_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    p999_ms: f64,
+    buckets: [(&'static str, u64); 8],
+}
+
+fn snapshot_ingest_latency(hist_mtx: &Mutex<Histogram<u64>>) -> LatencySnapshot {
+    let h = hist_mtx.lock().unwrap();
+    let samples = h.len();
+    let sum_ms = if samples > 0 {
+        (h.mean() * samples as f64) / 1000.0
+    } else {
+        0.0
+    };
+    let count_le = |ms: f64| -> u64 {
+        let us = (ms * 1000.0) as u64;
+        h.count_between(0, us)
+    };
+    LatencySnapshot {
+        samples,
+        sum_ms,
+        p50_ms: h.value_at_quantile(0.50) as f64 / 1000.0,
+        p95_ms: h.value_at_quantile(0.95) as f64 / 1000.0,
+        p99_ms: h.value_at_quantile(0.99) as f64 / 1000.0,
+        p999_ms: h.value_at_quantile(0.999) as f64 / 1000.0,
+        buckets: [
+            ("0.5", count_le(0.5)),
+            ("1", count_le(1.0)),
+            ("2", count_le(2.0)),
+            ("5", count_le(5.0)),
+            ("10", count_le(10.0)),
+            ("25", count_le(25.0)),
+            ("50", count_le(50.0)),
+            ("100", count_le(100.0)),
+        ],
+    }
+}
+
 fn format_prometheus_metrics(state: &EngineState) -> String {
+    use std::fmt::Write as _;
     let m = &state.metrics;
     let cbq = m.callback_queue.snapshot();
+    let lat = snapshot_ingest_latency(&state.latency_hist);
+    let wal_s = aggregate_wal_stats(&state.workers);
     let (w_min, w_max, w_total) = worker_inflight_stats(&state.workers);
-    let (ready, draining, wal_done, smpp_ok, _) = is_ready(state);
-    format!(
-        "# TYPE motor_rcs_accepted_total counter\n\
+    let (ready, draining, wal_done, smpp_ok, oauth_ok) = is_ready(state);
+
+    let mut out = String::with_capacity(4096);
+    let _ = write!(
+        out,
+        "# HELP motor_rcs_accepted_total Total messages accepted into durable WAL.\n\
+# TYPE motor_rcs_accepted_total counter\n\
 motor_rcs_accepted_total {}\n\
+# HELP motor_rcs_dispatched_rbm_total Total messages accepted by RBM gateway.\n\
 # TYPE motor_rcs_dispatched_rbm_total counter\n\
 motor_rcs_dispatched_rbm_total {}\n\
+# HELP motor_rcs_delivered_rcs_total Total RCS DELIVERED receipts.\n\
 # TYPE motor_rcs_delivered_rcs_total counter\n\
 motor_rcs_delivered_rcs_total {}\n\
+# HELP motor_rcs_read_rcs_total Total RCS READ receipts.\n\
 # TYPE motor_rcs_read_rcs_total counter\n\
 motor_rcs_read_rcs_total {}\n\
+# HELP motor_rcs_inbound_mo_total Total inbound MO customer messages.\n\
 # TYPE motor_rcs_inbound_mo_total counter\n\
 motor_rcs_inbound_mo_total {}\n\
+# HELP motor_rcs_clicks_total Total rich suggestion button click events.\n\
+# TYPE motor_rcs_clicks_total counter\n\
+motor_rcs_clicks_total {}\n\
+# HELP motor_rcs_fallback_sms_total Total messages transitioned to SMS fallback.\n\
 # TYPE motor_rcs_fallback_sms_total counter\n\
 motor_rcs_fallback_sms_total {}\n\
+# HELP motor_rcs_sent_sms_total Total SMS fallback messages confirmed by SMSC.\n\
 # TYPE motor_rcs_sent_sms_total counter\n\
 motor_rcs_sent_sms_total {}\n\
+# HELP motor_rcs_delivered_sms_total Total SMS DELIVRD delivery receipts.\n\
 # TYPE motor_rcs_delivered_sms_total counter\n\
 motor_rcs_delivered_sms_total {}\n\
+# HELP motor_rcs_sms_failed_total Total SMS submission or DLR failures.\n\
 # TYPE motor_rcs_sms_failed_total counter\n\
 motor_rcs_sms_failed_total {}\n\
+# HELP motor_rcs_sms_multipart_segments_total Total multipart SMS segments emitted.\n\
 # TYPE motor_rcs_sms_multipart_segments_total counter\n\
 motor_rcs_sms_multipart_segments_total {}\n\
+# HELP motor_rcs_fallback_whatsapp_total Total messages routed to WhatsApp fallback.\n\
+# TYPE motor_rcs_fallback_whatsapp_total counter\n\
+motor_rcs_fallback_whatsapp_total {}\n\
+# HELP motor_rcs_fallback_email_total Total messages routed to Email fallback.\n\
+# TYPE motor_rcs_fallback_email_total counter\n\
+motor_rcs_fallback_email_total {}\n\
+# HELP motor_rcs_rbm_revokes_sent_total Total RBM DELETE revocations sent prior to fallback.\n\
 # TYPE motor_rcs_rbm_revokes_sent_total counter\n\
 motor_rcs_rbm_revokes_sent_total {}\n\
+# HELP motor_rcs_neg_cap_cache_hits_total Total RBM round-trips skipped via negative capability cache.\n\
 # TYPE motor_rcs_neg_cap_cache_hits_total counter\n\
 motor_rcs_neg_cap_cache_hits_total {}\n\
+# HELP motor_rcs_late_rcs_discarded_total Late RCS receipts discarded after SMS fallback.\n\
 # TYPE motor_rcs_late_rcs_discarded_total counter\n\
 motor_rcs_late_rcs_discarded_total {}\n\
+# HELP motor_rcs_failed_total Total permanently failed messages.\n\
+# TYPE motor_rcs_failed_total counter\n\
+motor_rcs_failed_total {}\n\
+# HELP motor_rcs_rbm_errors_total Total upstream RBM dispatch errors.\n\
+# TYPE motor_rcs_rbm_errors_total counter\n\
+motor_rcs_rbm_errors_total {}\n\
+# HELP motor_rcs_dlq_enqueued_total Total messages enqueued for DLQ backoff retry.\n\
+# TYPE motor_rcs_dlq_enqueued_total counter\n\
+motor_rcs_dlq_enqueued_total {}\n\
+# HELP motor_rcs_dlq_pending Current messages pending retry in DLQ heaps.\n\
+# TYPE motor_rcs_dlq_pending gauge\n\
+motor_rcs_dlq_pending {}\n\
+# HELP motor_rcs_duplicate_idempotency_total Requests rejected as duplicate Idempotency-Key.\n\
+# TYPE motor_rcs_duplicate_idempotency_total counter\n\
+motor_rcs_duplicate_idempotency_total {}\n\
+# HELP motor_rcs_duplicate_deliveries_total Prevented duplicate channel deliveries.\n\
+# TYPE motor_rcs_duplicate_deliveries_total counter\n\
+motor_rcs_duplicate_deliveries_total {}\n\
+# HELP motor_rcs_optout_blocked_total Outbound messages blocked by opt-out registry.\n\
+# TYPE motor_rcs_optout_blocked_total counter\n\
+motor_rcs_optout_blocked_total {}\n\
+# HELP motor_rcs_optout_auto_total Automatic opt-outs registered from keywords or webhooks.\n\
+# TYPE motor_rcs_optout_auto_total counter\n\
+motor_rcs_optout_auto_total {}\n\
+# HELP motor_rcs_hmac_invalid_total Webhooks rejected for invalid HMAC-SHA512 signature.\n\
 # TYPE motor_rcs_hmac_invalid_total counter\n\
 motor_rcs_hmac_invalid_total {}\n\
+# HELP motor_rcs_oidc_auth_ok_total Webhooks authenticated via Google Pub/Sub OIDC.\n\
 # TYPE motor_rcs_oidc_auth_ok_total counter\n\
 motor_rcs_oidc_auth_ok_total {}\n\
+# HELP motor_rcs_oidc_auth_failed_total Webhooks rejected by OIDC verifier.\n\
 # TYPE motor_rcs_oidc_auth_failed_total counter\n\
 motor_rcs_oidc_auth_failed_total {}\n\
+# HELP motor_rcs_rate_limited_total Messages rejected by per-tenant token bucket.\n\
 # TYPE motor_rcs_rate_limited_total counter\n\
 motor_rcs_rate_limited_total {}\n\
+# HELP motor_rcs_tenant_inflight_limited_total Messages rejected by per-tenant in-flight cap.\n\
 # TYPE motor_rcs_tenant_inflight_limited_total counter\n\
 motor_rcs_tenant_inflight_limited_total {}\n\
+# HELP motor_rcs_insufficient_credits_total Messages rejected with HTTP 402 insufficient credits.\n\
 # TYPE motor_rcs_insufficient_credits_total counter\n\
 motor_rcs_insufficient_credits_total {}\n\
+# HELP motor_rcs_ring_full_total Messages rejected with HTTP 503 worker backpressure.\n\
 # TYPE motor_rcs_ring_full_total counter\n\
 motor_rcs_ring_full_total {}\n\
+# HELP motor_rcs_wal_errors_total WAL write or corruption errors.\n\
 # TYPE motor_rcs_wal_errors_total counter\n\
 motor_rcs_wal_errors_total {}\n\
+# HELP motor_rcs_wal_replayed_total Pending WAL records replayed after restart.\n\
 # TYPE motor_rcs_wal_replayed_total counter\n\
 motor_rcs_wal_replayed_total {}\n\
+# HELP motor_rcs_wal_records_written_total Total WAL records persisted across all shards.\n\
+# TYPE motor_rcs_wal_records_written_total counter\n\
+motor_rcs_wal_records_written_total {}\n\
+# HELP motor_rcs_wal_blocks_written_total Total LZ4 WAL blocks flushed.\n\
+# TYPE motor_rcs_wal_blocks_written_total counter\n\
+motor_rcs_wal_blocks_written_total {}\n\
+# HELP motor_rcs_wal_fsyncs_total Total fdatasync calls completed by WAL threads.\n\
+# TYPE motor_rcs_wal_fsyncs_total counter\n\
+motor_rcs_wal_fsyncs_total {}\n\
+# HELP motor_rcs_wal_raw_bytes_total Uncompressed WAL bytes written.\n\
+# TYPE motor_rcs_wal_raw_bytes_total counter\n\
+motor_rcs_wal_raw_bytes_total {}\n\
+# HELP motor_rcs_wal_compressed_bytes_total LZ4 compressed WAL bytes written.\n\
+# TYPE motor_rcs_wal_compressed_bytes_total counter\n\
+motor_rcs_wal_compressed_bytes_total {}\n\
+# HELP motor_rcs_wal_segments_rotated_total WAL segment rotations performed.\n\
+# TYPE motor_rcs_wal_segments_rotated_total counter\n\
+motor_rcs_wal_segments_rotated_total {}\n\
+# HELP motor_rcs_wal_segments_pruned_total Sealed WAL segments reclaimed.\n\
+# TYPE motor_rcs_wal_segments_pruned_total counter\n\
+motor_rcs_wal_segments_pruned_total {}\n\
+# HELP motor_rcs_billing_basic_total Basic billable messages recorded.\n\
+# TYPE motor_rcs_billing_basic_total counter\n\
+motor_rcs_billing_basic_total {}\n\
+# HELP motor_rcs_billing_single_total Single (rich/long) billable messages recorded.\n\
+# TYPE motor_rcs_billing_single_total counter\n\
+motor_rcs_billing_single_total {}\n\
+# HELP motor_rcs_billing_sessions_total 24h conversational sessions opened.\n\
+# TYPE motor_rcs_billing_sessions_total counter\n\
+motor_rcs_billing_sessions_total {}\n\
+# HELP motor_rcs_conversation_active Current active 24h conversational windows.\n\
+# TYPE motor_rcs_conversation_active gauge\n\
+motor_rcs_conversation_active {}\n\
+# HELP motor_rcs_telemetry_flushed_total ClickHouse telemetry rows flushed.\n\
 # TYPE motor_rcs_telemetry_flushed_total counter\n\
 motor_rcs_telemetry_flushed_total {}\n\
+# HELP motor_rcs_telemetry_dropped_total ClickHouse telemetry rows dropped on backpressure.\n\
 # TYPE motor_rcs_telemetry_dropped_total counter\n\
 motor_rcs_telemetry_dropped_total {}\n\
+# HELP motor_rcs_telemetry_flush_errors_total ClickHouse batch flush failures.\n\
 # TYPE motor_rcs_telemetry_flush_errors_total counter\n\
 motor_rcs_telemetry_flush_errors_total {}\n\
+# HELP motor_rcs_client_callbacks_enqueued_total Tenant callbacks enqueued.\n\
 # TYPE motor_rcs_client_callbacks_enqueued_total counter\n\
 motor_rcs_client_callbacks_enqueued_total {}\n\
+# HELP motor_rcs_client_callbacks_delivered_total Tenant callbacks delivered.\n\
 # TYPE motor_rcs_client_callbacks_delivered_total counter\n\
 motor_rcs_client_callbacks_delivered_total {}\n\
+# HELP motor_rcs_client_callbacks_failed_total Tenant callbacks permanently failed.\n\
 # TYPE motor_rcs_client_callbacks_failed_total counter\n\
 motor_rcs_client_callbacks_failed_total {}\n\
+# HELP motor_rcs_client_callbacks_dropped_total Tenant callbacks dropped on queue cap.\n\
 # TYPE motor_rcs_client_callbacks_dropped_total counter\n\
 motor_rcs_client_callbacks_dropped_total {}\n\
+# HELP motor_rcs_client_callbacks_cb_short_circuited_total Tenant callbacks short-circuited by open circuit breaker.\n\
 # TYPE motor_rcs_client_callbacks_cb_short_circuited_total counter\n\
 motor_rcs_client_callbacks_cb_short_circuited_total {}\n\
+# HELP motor_rcs_client_callbacks_ssrf_blocked_total Outbound callbacks blocked by SSRF filter.\n\
 # TYPE motor_rcs_client_callbacks_ssrf_blocked_total counter\n\
 motor_rcs_client_callbacks_ssrf_blocked_total {}\n\
+# HELP motor_rcs_client_callbacks_per_host_dropped_total Callbacks dropped due to per-host queue saturation.\n\
 # TYPE motor_rcs_client_callbacks_per_host_dropped_total counter\n\
 motor_rcs_client_callbacks_per_host_dropped_total {}\n\
+# HELP motor_rcs_callback_queue_p99_ms p99 webhook ring wait latency in milliseconds.\n\
 # TYPE motor_rcs_callback_queue_p99_ms gauge\n\
 motor_rcs_callback_queue_p99_ms {:.3}\n\
+# HELP motor_rcs_ingest_latency_p50_ms Ingest + WAL commit p50 latency in milliseconds.\n\
+# TYPE motor_rcs_ingest_latency_p50_ms gauge\n\
+motor_rcs_ingest_latency_p50_ms {:.3}\n\
+# HELP motor_rcs_ingest_latency_p99_ms Ingest + WAL commit p99 latency in milliseconds.\n\
+# TYPE motor_rcs_ingest_latency_p99_ms gauge\n\
+motor_rcs_ingest_latency_p99_ms {:.3}\n\
+# HELP motor_rcs_ingest_latency_p999_ms Ingest + WAL commit p99.9 latency in milliseconds.\n\
+# TYPE motor_rcs_ingest_latency_p999_ms gauge\n\
+motor_rcs_ingest_latency_p999_ms {:.3}\n\
+# HELP motor_rcs_worker_inflight_min Minimum in-flight FSM messages across workers.\n\
 # TYPE motor_rcs_worker_inflight_min gauge\n\
 motor_rcs_worker_inflight_min {}\n\
+# HELP motor_rcs_worker_inflight_max Maximum in-flight FSM messages across workers.\n\
 # TYPE motor_rcs_worker_inflight_max gauge\n\
 motor_rcs_worker_inflight_max {}\n\
+# HELP motor_rcs_worker_inflight_total Total in-flight FSM messages across all workers.\n\
 # TYPE motor_rcs_worker_inflight_total gauge\n\
 motor_rcs_worker_inflight_total {}\n\
+# HELP motor_rcs_ready Overall readiness state (1=ready, 0=not ready).\n\
 # TYPE motor_rcs_ready gauge\n\
 motor_rcs_ready {}\n\
+# HELP motor_rcs_draining Graceful shutdown draining flag.\n\
 # TYPE motor_rcs_draining gauge\n\
 motor_rcs_draining {}\n\
+# HELP motor_rcs_wal_replay_done WAL startup replay completion flag.\n\
 # TYPE motor_rcs_wal_replay_done gauge\n\
 motor_rcs_wal_replay_done {}\n\
+# HELP motor_rcs_smpp_connected All required worker SMPP sessions bound flag.\n\
 # TYPE motor_rcs_smpp_connected gauge\n\
 motor_rcs_smpp_connected {}\n\
+# HELP motor_rcs_oauth_ok OAuth2 RBM credential readiness flag.\n\
+# TYPE motor_rcs_oauth_ok gauge\n\
+motor_rcs_oauth_ok {}\n\
+# HELP motor_rcs_rss_mb Process resident set size in MiB.\n\
 # TYPE motor_rcs_rss_mb gauge\n\
 motor_rcs_rss_mb {:.2}\n",
         m.accepted.load(Ordering::Relaxed),
@@ -575,14 +763,25 @@ motor_rcs_rss_mb {:.2}\n",
         m.delivered_rcs.load(Ordering::Relaxed),
         m.read_rcs.load(Ordering::Relaxed),
         m.inbound_mo.load(Ordering::Relaxed),
+        m.clicks.load(Ordering::Relaxed),
         m.fallback_sms.load(Ordering::Relaxed),
         m.sent_sms.load(Ordering::Relaxed),
         m.delivered_sms.load(Ordering::Relaxed),
         m.sms_failed.load(Ordering::Relaxed),
         m.sms_multipart_segments.load(Ordering::Relaxed),
+        state.fallback_dispatcher.fallback_whatsapp.load(Ordering::Relaxed),
+        state.fallback_dispatcher.fallback_email.load(Ordering::Relaxed),
         m.rbm_revokes_sent.load(Ordering::Relaxed),
         m.neg_cap_cache_hits.load(Ordering::Relaxed),
         m.late_rcs_discarded.load(Ordering::Relaxed),
+        m.failed.load(Ordering::Relaxed),
+        m.rbm_errors.load(Ordering::Relaxed),
+        m.dlq_enqueued.load(Ordering::Relaxed),
+        m.dlq_pending.load(Ordering::Relaxed),
+        m.duplicate_idempotency.load(Ordering::Relaxed),
+        m.duplicate_deliveries.load(Ordering::Relaxed),
+        m.optout_blocked.load(Ordering::Relaxed),
+        m.optout_auto.load(Ordering::Relaxed),
         m.hmac_invalid.load(Ordering::Relaxed),
         m.oidc_auth_ok.load(Ordering::Relaxed),
         m.oidc_auth_failed.load(Ordering::Relaxed),
@@ -592,6 +791,17 @@ motor_rcs_rss_mb {:.2}\n",
         m.ring_full.load(Ordering::Relaxed),
         m.wal_errors.load(Ordering::Relaxed),
         m.wal_replayed.load(Ordering::Relaxed),
+        wal_s.records_written,
+        wal_s.blocks_written,
+        wal_s.fsync_count,
+        wal_s.raw_bytes_written,
+        wal_s.compressed_bytes_written,
+        wal_s.segments_rotated,
+        wal_s.segments_pruned,
+        state.billing.basic.load(Ordering::Relaxed),
+        state.billing.single.load(Ordering::Relaxed),
+        state.billing.sessions.load(Ordering::Relaxed),
+        m.conversation_active.load(Ordering::Relaxed),
         state.telemetry.flushed.load(Ordering::Relaxed),
         state.telemetry.dropped.load(Ordering::Relaxed),
         state.telemetry.flush_errors.load(Ordering::Relaxed),
@@ -603,6 +813,9 @@ motor_rcs_rss_mb {:.2}\n",
         state.callback_dispatcher.ssrf_blocked.load(Ordering::Relaxed),
         state.callback_dispatcher.per_host_dropped.load(Ordering::Relaxed),
         cbq.p99_ms,
+        lat.p50_ms,
+        lat.p99_ms,
+        lat.p999_ms,
         w_min,
         w_max,
         w_total,
@@ -610,8 +823,39 @@ motor_rcs_rss_mb {:.2}\n",
         draining as u8,
         wal_done as u8,
         smpp_ok as u8,
+        oauth_ok as u8,
         read_rss_mb(),
-    )
+    );
+
+    // Prometheus histogram for ingest + WAL commit latency
+    out.push_str("# HELP motor_rcs_ingest_latency_ms Ingest + WAL commit latency distribution in milliseconds.\n");
+    out.push_str("# TYPE motor_rcs_ingest_latency_ms histogram\n");
+    for (le, count) in lat.buckets {
+        let _ = writeln!(
+            out,
+            "motor_rcs_ingest_latency_ms_bucket{{le=\"{le}\"}} {count}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "motor_rcs_ingest_latency_ms_bucket{{le=\"+Inf\"}} {}",
+        lat.samples
+    );
+    let _ = writeln!(out, "motor_rcs_ingest_latency_ms_sum {:.3}", lat.sum_ms);
+    let _ = writeln!(out, "motor_rcs_ingest_latency_ms_count {}", lat.samples);
+
+    // Per-worker labeled in-flight gauge
+    out.push_str("# HELP motor_rcs_worker_inflight Current in-flight FSM messages per worker shard.\n");
+    out.push_str("# TYPE motor_rcs_worker_inflight gauge\n");
+    for w in &state.workers {
+        let _ = writeln!(
+            out,
+            "motor_rcs_worker_inflight{{worker=\"{}\"}} {}",
+            w.id,
+            w.inflight()
+        );
+    }
+    out
 }
 
 #[inline]
@@ -860,8 +1104,13 @@ async fn run_ws_session(ws_stream: WebSocketStream<TokioIo<hyper::upgrade::Upgra
                 } else {
                     0.0
                 };
-                let dlq_size = state.metrics.dlq_enqueued.load(Ordering::Relaxed);
+                let dlq_size = state.metrics.dlq_pending.load(Ordering::Relaxed);
+                let dlq_enqueued = state.metrics.dlq_enqueued.load(Ordering::Relaxed);
                 let rss_mb = read_rss_mb();
+                let (ready, draining, wal_done, smpp_ok, oauth_ok) = is_ready(&state);
+                let wal_s = aggregate_wal_stats(&state.workers);
+                let cb_open = state.callback_dispatcher.cb_short_circuited.load(Ordering::Relaxed);
+                let ssrf_blocked = state.callback_dispatcher.ssrf_blocked.load(Ordering::Relaxed);
 
                 let (p50, p95, p99, p999) = {
                     let h = state.latency_hist.lock().unwrap();
@@ -874,10 +1123,12 @@ async fn run_ws_session(ws_stream: WebSocketStream<TokioIo<hyper::upgrade::Upgra
                 };
 
                 let payload = format!(
-                    r#"{{"type":"metrics","tps":{tps},"fallback_pct":{fallback_pct:.2},"dlq_size":{dlq_size},"rss_mb":{rss_mb:.2},"p50_ms":{p50:.3},"p95_ms":{p95:.3},"p99_ms":{p99:.3},"p999_ms":{p999:.3},"accepted":{accepted},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{fallback},"delivered_sms":{}}}"#,
+                    r#"{{"type":"metrics","tps":{tps},"fallback_pct":{fallback_pct:.2},"dlq_size":{dlq_size},"dlq_enqueued":{dlq_enqueued},"rss_mb":{rss_mb:.2},"p50_ms":{p50:.3},"p95_ms":{p95:.3},"p99_ms":{p99:.3},"p999_ms":{p999:.3},"accepted":{accepted},"delivered_rcs":{},"read_rcs":{},"fallback_sms":{fallback},"delivered_sms":{},"ready":{ready},"draining":{draining},"wal_replay_done":{wal_done},"smpp_connected":{smpp_ok},"oauth_ok":{oauth_ok},"cb_short_circuited":{cb_open},"ssrf_blocked":{ssrf_blocked},"wal_fsyncs":{},"wal_records_written":{}}}"#,
                     state.metrics.delivered_rcs.load(Ordering::Relaxed),
                     state.metrics.read_rcs.load(Ordering::Relaxed),
                     state.metrics.delivered_sms.load(Ordering::Relaxed),
+                    wal_s.fsync_count,
+                    wal_s.records_written,
                 );
                 if ws.send(WsMessage::Text(payload.into())).await.is_err() {
                     break;
@@ -987,10 +1238,12 @@ async fn handle_http(
                 ));
             }
             let cbq = state.metrics.callback_queue.snapshot();
+            let lat = snapshot_ingest_latency(&state.latency_hist);
+            let wal_s = aggregate_wal_stats(&state.workers);
             let (w_min, w_max, w_total) = worker_inflight_stats(&state.workers);
-            let (ready, draining, wal_done, smpp_ok, _) = is_ready(&state);
+            let (ready, draining, wal_done, smpp_ok, oauth_ok) = is_ready(&state);
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"sms_failed":{},"sms_multipart_segments":{},"rbm_revokes_sent":{},"neg_cap_cache_hits":{},"late_rcs_discarded":{},"hmac_invalid":{},"oidc_auth_ok":{},"oidc_auth_failed":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"tenant_inflight_limited":{},"insufficient_credits":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"client_callbacks_dropped":{},"client_callbacks_cb_short_circuited":{},"client_callbacks_ssrf_blocked":{},"client_callbacks_per_host_dropped":{},"telemetry_flushed":{},"telemetry_dropped":{},"telemetry_flush_errors":{},"worker_inflight_min":{},"worker_inflight_max":{},"worker_inflight_total":{},"fallback_whatsapp":{},"fallback_email":{},"ready":{},"draining":{},"wal_replay_done":{},"smpp_connected":{},"rss_mb":{:.2}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"ingest_latency_p50_ms":{:.3},"ingest_latency_p95_ms":{:.3},"ingest_latency_p99_ms":{:.3},"ingest_latency_p999_ms":{:.3},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"sms_failed":{},"sms_multipart_segments":{},"rbm_revokes_sent":{},"neg_cap_cache_hits":{},"late_rcs_discarded":{},"hmac_invalid":{},"oidc_auth_ok":{},"oidc_auth_failed":{},"dlq_enqueued":{},"dlq_pending":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"wal_replayed":{},"wal_records_written":{},"wal_blocks_written":{},"wal_fsyncs":{},"wal_raw_bytes":{},"wal_compressed_bytes":{},"wal_segments_rotated":{},"wal_segments_pruned":{},"duplicate_idempotency":{},"rate_limited":{},"tenant_inflight_limited":{},"insufficient_credits":{},"high_prio_processed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"client_callbacks_dropped":{},"client_callbacks_cb_short_circuited":{},"client_callbacks_ssrf_blocked":{},"client_callbacks_per_host_dropped":{},"telemetry_flushed":{},"telemetry_dropped":{},"telemetry_flush_errors":{},"worker_inflight_min":{},"worker_inflight_max":{},"worker_inflight_total":{},"fallback_whatsapp":{},"fallback_email":{},"ready":{},"draining":{},"wal_replay_done":{},"smpp_connected":{},"oauth_ok":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
@@ -999,6 +1252,10 @@ async fn handle_http(
                 state.metrics.conversation_sessions_opened.load(Ordering::Relaxed),
                 state.metrics.conversation_multi_turn.load(Ordering::Relaxed),
                 state.metrics.conversation_active.load(Ordering::Relaxed),
+                lat.p50_ms,
+                lat.p95_ms,
+                lat.p99_ms,
+                lat.p999_ms,
                 cbq.samples,
                 cbq.avg_ms,
                 cbq.p50_ms,
@@ -1018,17 +1275,25 @@ async fn handle_http(
                 state.metrics.oidc_auth_ok.load(Ordering::Relaxed),
                 state.metrics.oidc_auth_failed.load(Ordering::Relaxed),
                 state.metrics.dlq_enqueued.load(Ordering::Relaxed),
+                state.metrics.dlq_pending.load(Ordering::Relaxed),
                 state.metrics.failed.load(Ordering::Relaxed),
                 state.metrics.duplicate_deliveries.load(Ordering::Relaxed),
                 state.metrics.rbm_errors.load(Ordering::Relaxed),
                 state.metrics.ring_full.load(Ordering::Relaxed),
                 state.metrics.wal_errors.load(Ordering::Relaxed),
+                state.metrics.wal_replayed.load(Ordering::Relaxed),
+                wal_s.records_written,
+                wal_s.blocks_written,
+                wal_s.fsync_count,
+                wal_s.raw_bytes_written,
+                wal_s.compressed_bytes_written,
+                wal_s.segments_rotated,
+                wal_s.segments_pruned,
                 state.metrics.duplicate_idempotency.load(Ordering::Relaxed),
                 state.metrics.rate_limited.load(Ordering::Relaxed),
                 state.metrics.tenant_inflight_limited.load(Ordering::Relaxed),
                 state.metrics.insufficient_credits.load(Ordering::Relaxed),
                 state.metrics.high_prio_processed.load(Ordering::Relaxed),
-                state.metrics.wal_replayed.load(Ordering::Relaxed),
                 state.metrics.clicks.load(Ordering::Relaxed),
                 state.metrics.optout_blocked.load(Ordering::Relaxed),
                 state.metrics.optout_auto.load(Ordering::Relaxed),
@@ -1054,6 +1319,7 @@ async fn handle_http(
                 draining,
                 wal_done,
                 smpp_ok,
+                oauth_ok,
                 read_rss_mb(),
             );
             Ok(cors_response(
