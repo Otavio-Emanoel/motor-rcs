@@ -1,7 +1,12 @@
-target/
-.git/
-web-ui/node_modules/
-web-ui/.next/
-wal-data/
+.git
+.gitignore
+target
+wal-data
+data
 *.wal
 *.log
+docs
+web-ui/node_modules
+web-ui/.next
+.env
+.env.local

@@ -3,16 +3,34 @@ FROM rust:1-bookworm AS builder
 ARG BIN_NAME
 WORKDIR /app
 
-COPY Cargo.toml ./
+# Copy manifests + lockfile first for reproducible --locked dependency caching
+COPY Cargo.toml Cargo.lock ./
+COPY crates/engine-core/Cargo.toml crates/engine-core/Cargo.toml
+COPY crates/wal/Cargo.toml crates/wal/Cargo.toml
+COPY crates/timing-wheel/Cargo.toml crates/timing-wheel/Cargo.toml
+COPY crates/smpp-client/Cargo.toml crates/smpp-client/Cargo.toml
+COPY crates/smpp-mock/Cargo.toml crates/smpp-mock/Cargo.toml
+COPY crates/rbm-mock/Cargo.toml crates/rbm-mock/Cargo.toml
+COPY crates/loadgen/Cargo.toml crates/loadgen/Cargo.toml
+
 COPY crates ./crates
 
-RUN cargo build --release --bin "${BIN_NAME}"
+RUN cargo build --release --locked --bin "${BIN_NAME}"
 
 FROM debian:bookworm-slim AS runtime
 
 ARG BIN_NAME
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 motor \
+    && useradd --system --uid 10001 --gid motor --create-home --shell /usr/sbin/nologin motor \
+    && mkdir -p /var/lib/motor-rcs/wal \
+    && chown -R motor:motor /var/lib/motor-rcs
 
 COPY --from=builder "/app/target/release/${BIN_NAME}" /usr/local/bin/app
+
+USER motor:motor
+WORKDIR /var/lib/motor-rcs
 
 ENTRYPOINT ["/usr/local/bin/app"]

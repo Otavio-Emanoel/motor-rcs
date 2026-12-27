@@ -31,6 +31,10 @@ use wal::WalConfig;
 #[derive(Parser, Debug)]
 #[command(name = "engine-core", about = "Shared-Nothing RCS/SMS Messaging Engine")]
 struct Args {
+    /// Built-in HTTP healthcheck probe mode (exits 0 on HTTP 200, non-zero otherwise; removes curl from container).
+    #[arg(long)]
+    healthcheck: Option<String>,
+
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
 
@@ -167,8 +171,43 @@ async fn shutdown_signal() {
     }
 }
 
+fn run_http_healthcheck(url: &str) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("healthcheck URL must start with http://"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let addr = host_port
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("failed to resolve {host_port}"))?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf)?;
+    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        anyhow::bail!("unhealthy response: {}", head.lines().next().unwrap_or("eof"))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(ref url) = args.healthcheck {
+        return run_http_healthcheck(url);
+    }
     let detected_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);

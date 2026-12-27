@@ -9,6 +9,10 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser, Debug)]
 #[command(name = "smpp-mock", about = "SMPP 3.4 SMSC Simulator")]
 struct Args {
+    /// Built-in TCP healthcheck probe mode (exits 0 if TCP connect succeeds).
+    #[arg(long)]
+    healthcheck: Option<String>,
+
     #[arg(long)]
     bind: Option<SocketAddr>,
 
@@ -18,13 +22,21 @@ struct Args {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    if let Some(ref target) = args.healthcheck {
+        use std::net::ToSocketAddrs;
+        let addr = target
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("failed to resolve {target}"))?;
+        let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-
-    let args = Args::parse();
     let bind_addr: SocketAddr = match args.bind {
         Some(addr) => addr,
         None => std::env::var("SMPP_BIND")
