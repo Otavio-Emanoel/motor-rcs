@@ -412,12 +412,21 @@ struct TrackedMeta {
     delivered_at_ms: Option<u64>,
 }
 
-#[allow(dead_code)]
+#[inline]
+fn billing_type_label(bt: BillingType) -> &'static str {
+    match bt {
+        BillingType::Basic => "basic",
+        BillingType::Single => "single",
+        BillingType::Session => "session",
+    }
+}
+
 struct SmsDlrContext {
     msg_id: String,
     msisdn: String,
-    campaign_id: String,
-    client_id: String,
+    campaign_id: Arc<str>,
+    client_id: Arc<str>,
+    billing_type: &'static str,
     ext_id: Option<String>,
     webhook: Option<WebhookTarget>,
     sent_at: Instant,
@@ -481,6 +490,8 @@ struct WorkerLocalState {
     wal: Arc<WalWriter>,
     wal_replay: bool,
     rcs_timeout: Duration,
+    default_campaign: Arc<str>,
+    default_client: Arc<str>,
 }
 
 impl WorkerLocalState {
@@ -774,15 +785,46 @@ impl WorkerLocalState {
     }
     #[inline]
     fn emit_event(&self, msg_id: &str, msisdn: &str, channel: &'static str, status: &'static str) {
+        self.emit_event_with_label(msg_id, msisdn, channel, status, "");
+    }
+
+    #[inline]
+    fn emit_event_with_label(
+        &self,
+        msg_id: &str,
+        msisdn: &str,
+        channel: &'static str,
+        status: &'static str,
+        button_label: &str,
+    ) {
         if self.telemetry.is_enabled() {
+            let (campaign_id, client_id, billing_type) = match self.get_msg_meta(msg_id) {
+                Some(m) => (
+                    Arc::<str>::from(m.campaign_id.as_str()),
+                    Arc::<str>::from(m.account_id.as_str()),
+                    billing_type_label(m.billing_type),
+                ),
+                None => (
+                    Arc::clone(&self.default_campaign),
+                    Arc::clone(&self.default_client),
+                    "single",
+                ),
+            };
+            let latency_us = self
+                .fsm
+                .get(msg_id)
+                .map(|e| e.created_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32)
+                .unwrap_or(1);
             self.telemetry.emit(TelemetryEvent {
                 message_id: msg_id.to_string(),
-                campaign_id: "camp-default",
-                client_id: "default",
+                campaign_id,
+                client_id,
                 msisdn_hash: xxh3_64(msisdn.as_bytes()),
                 channel,
                 status,
-                latency_us: 150,
+                billing_type,
+                button_label: button_label.to_string(),
+                latency_us,
                 timestamp_ms: TelemetryEvent::now_ms(),
             });
         }
@@ -939,14 +981,33 @@ impl WorkerLocalState {
             0
         };
         if need_tel {
+            let (campaign_id, client_id, billing_type) = match meta {
+                Some(ref m) => (
+                    Arc::<str>::from(m.campaign_id.as_str()),
+                    Arc::<str>::from(m.account_id.as_str()),
+                    billing_type_label(m.billing_type),
+                ),
+                None => (
+                    Arc::clone(&self.default_campaign),
+                    Arc::clone(&self.default_client),
+                    "single",
+                ),
+            };
+            let latency_us = self
+                .fsm
+                .get(msg_id)
+                .map(|e| e.created_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32)
+                .unwrap_or(1);
             self.telemetry.emit(TelemetryEvent {
                 message_id: msg_id_owned.clone(),
-                campaign_id: "camp-default",
-                client_id: "default",
+                campaign_id,
+                client_id,
                 msisdn_hash,
                 channel: "SMS",
                 status: "FALLBACK_SMS",
-                latency_us: 200,
+                billing_type,
+                button_label: String::new(),
+                latency_us,
                 timestamp_ms: TelemetryEvent::now_ms(),
             });
         }
@@ -1114,22 +1175,27 @@ fn spawn_smpp_fallback(
         st.metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
 
         let now = Instant::now();
+        let (campaign_arc, client_arc, billing_lbl) = match job.meta {
+            Some(ref m) => (
+                Arc::<str>::from(m.campaign_id.as_str()),
+                Arc::<str>::from(m.account_id.as_str()),
+                billing_type_label(m.billing_type),
+            ),
+            None => (
+                Arc::clone(&st.default_campaign),
+                Arc::clone(&st.default_client),
+                "single",
+            ),
+        };
         for smsc_id in smsc_ids {
             st.insert_sms_dlr_context(
                 smsc_id,
                 SmsDlrContext {
                     msg_id: job.msg_id.clone(),
                     msisdn: job.msisdn.clone(),
-                    campaign_id: job
-                        .meta
-                        .as_ref()
-                        .map(|m| m.campaign_id.clone())
-                        .unwrap_or_else(|| "camp-default".to_string()),
-                    client_id: job
-                        .meta
-                        .as_ref()
-                        .map(|m| m.account_id.clone())
-                        .unwrap_or_else(|| "default".to_string()),
+                    campaign_id: Arc::clone(&campaign_arc),
+                    client_id: Arc::clone(&client_arc),
+                    billing_type: billing_lbl,
                     ext_id: job.meta.as_ref().and_then(|m| m.ext_id.clone()),
                     webhook: job.meta.as_ref().and_then(|m| m.webhook.clone()),
                     sent_at: now,
@@ -1138,14 +1204,21 @@ fn spawn_smpp_fallback(
         }
 
         if st.telemetry.is_enabled() {
+            let latency_us = st
+                .fsm
+                .get(&job.msg_id)
+                .map(|e| e.created_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32)
+                .unwrap_or(1);
             st.telemetry.emit(TelemetryEvent {
                 message_id: job.msg_id.clone(),
-                campaign_id: "camp-default",
-                client_id: "default",
+                campaign_id: campaign_arc,
+                client_id: client_arc,
                 msisdn_hash: job.msisdn_hash,
                 channel: "SMS",
                 status: "SENT_SMS",
-                latency_us: 250,
+                billing_type: billing_lbl,
+                button_label: String::new(),
+                latency_us,
                 timestamp_ms: TelemetryEvent::now_ms(),
             });
         }
@@ -1348,6 +1421,8 @@ async fn run_worker_loop(
         wal: Arc::clone(&wal),
         wal_replay,
         rcs_timeout: config.rcs_timeout,
+        default_campaign: Arc::from("camp-default"),
+        default_client: Arc::from("default"),
     }));
 
     // Correlate incoming SMPP Delivery Receipts (DLR) back to original msg_id/tenant.
@@ -1363,13 +1438,23 @@ async fn run_worker_loop(
                     .as_deref()
                     .and_then(|id| st.sms_dlr_map.remove(id));
 
-                let (msg_id, msisdn, latency_us) = match ctx {
+                let (msg_id, msisdn, campaign_id, client_id, billing_type, latency_us) = match ctx {
                     Some(ref c) => (
                         c.msg_id.clone(),
                         c.msisdn.clone(),
+                        Arc::clone(&c.campaign_id),
+                        Arc::clone(&c.client_id),
+                        c.billing_type,
                         c.sent_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32,
                     ),
-                    None => ("unknown-dlr".to_string(), dlr.source.clone(), 1000u32),
+                    None => (
+                        "unknown-dlr".to_string(),
+                        dlr.source.clone(),
+                        Arc::clone(&st.default_campaign),
+                        Arc::clone(&st.default_client),
+                        "single",
+                        1000u32,
+                    ),
                 };
 
                 if delivered {
@@ -1377,11 +1462,13 @@ async fn run_worker_loop(
                     if st.telemetry.is_enabled() {
                         st.telemetry.emit(TelemetryEvent {
                             message_id: msg_id.clone(),
-                            campaign_id: "camp-default",
-                            client_id: "default",
+                            campaign_id,
+                            client_id,
                             msisdn_hash: xxh3_64(msisdn.as_bytes()),
                             channel: "SMS",
                             status: "DELIVERED_SMS",
+                            billing_type,
+                            button_label: String::new(),
                             latency_us,
                             timestamp_ms: TelemetryEvent::now_ms(),
                         });
@@ -1415,11 +1502,13 @@ async fn run_worker_loop(
                     if st.telemetry.is_enabled() {
                         st.telemetry.emit(TelemetryEvent {
                             message_id: msg_id.clone(),
-                            campaign_id: "camp-default",
-                            client_id: "default",
+                            campaign_id,
+                            client_id,
                             msisdn_hash: xxh3_64(msisdn.as_bytes()),
                             channel: "SMS",
                             status: "FAILED_SMS",
+                            billing_type,
+                            button_label: String::new(),
                             latency_us,
                             timestamp_ms: TelemetryEvent::now_ms(),
                         });
@@ -1980,6 +2069,7 @@ async fn run_worker_loop(
                         msisdn_opt = st.msisdn_by_hash.get(&msisdn_hash).cloned();
                     }
                     let msisdn = msisdn_opt.unwrap_or_default();
+                    st.emit_event_with_label(&msg_id, &msisdn, "RCS", "CLICK", &label);
 
                     let mut dispatched_cb = false;
                     if !st.msg_meta.is_empty() {

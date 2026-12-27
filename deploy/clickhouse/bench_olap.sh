@@ -9,6 +9,7 @@ for b in $(seq 0 9); do
   OFFSET=$((b * 1000000))
   $CH_CMD --query "
     INSERT INTO motor_rcs.message_events
+      (message_id, campaign_id, client_id, msisdn_hash, channel, status, billing_type, button_label, latency_us, timestamp)
     SELECT
       concat('hist-', toString(number + ${OFFSET})),
       if(number % 2 = 0, 'camp-promo-01', 'camp-default'),
@@ -16,6 +17,8 @@ for b in $(seq 0 9); do
       cityHash64(number % 500000),
       if(number % 5 = 0, 'SMS', 'RCS'),
       multiIf(number % 5 = 0, 'DELIVERED_SMS', number % 4 = 0, 'READ_RCS', 'DELIVERED_RCS'),
+      if(number % 3 = 0, 'basic', 'single'),
+      if(number % 10 = 0, 'Saiba mais', ''),
       toUInt32(150 + (number % 9500)),
       now() - toIntervalMinute(number % 1440)
     FROM numbers(1000000)
@@ -32,15 +35,20 @@ $CH_CMD --query "SELECT count() FROM motor_rcs.message_events"
 run_timed_query() {
   local label="$1"
   local sql="$2"
-  # Warmup 1 call, then measure 3 runs
+  # Warmup 1 call, then average 3 runs
   $CH_CMD --query "$sql" >/dev/null
-  local t0 t1 ms
-  t0=$(date +%s%N)
-  local res
-  res=$($CH_CMD --query "$sql" --format TabSeparatedWithNames)
-  t1=$(date +%s%N)
-  ms=$(awk "BEGIN {printf \"%.2f\", ($t1 - $t0) / 1000000}")
-  echo "--- $label (${ms} ms) ---"
+  local total_ns=0
+  local res=""
+  for _ in 1 2 3; do
+    local t0 t1
+    t0=$(date +%s%N)
+    res=$($CH_CMD --query "$sql" --format TabSeparatedWithNames)
+    t1=$(date +%s%N)
+    total_ns=$((total_ns + t1 - t0))
+  done
+  local ms
+  ms=$(awk "BEGIN {printf \"%.2f\", ($total_ns / 3) / 1000000}")
+  echo "--- $label (avg 3 runs: ${ms} ms) ---"
   echo "$res"
 }
 

@@ -1,4 +1,6 @@
 -- ClickHouse OLAP Schema: Fact Table + Incremental Materialized Views (HLL + t-digest)
+-- Uses MergeTree() for immutable append-only transition events and bounded TTL retention
+-- across all 4 tables for predictable disk usage on constrained hosts.
 
 CREATE DATABASE IF NOT EXISTS motor_rcs;
 
@@ -15,9 +17,10 @@ CREATE TABLE IF NOT EXISTS motor_rcs.message_events
     latency_us   UInt32,
     timestamp    DateTime64(3, 'UTC')
 )
-ENGINE = ReplacingMergeTree()
+ENGINE = MergeTree()
 PARTITION BY toYYYYMMDD(timestamp)
-ORDER BY (campaign_id, timestamp, message_id)
+ORDER BY (campaign_id, timestamp, message_id, status)
+TTL toDateTime(timestamp) + INTERVAL 30 DAY DELETE
 SETTINGS index_granularity = 8192;
 
 ALTER TABLE motor_rcs.message_events
@@ -37,7 +40,8 @@ CREATE TABLE IF NOT EXISTS motor_rcs.campaign_minute_counts
 )
 ENGINE = SummingMergeTree()
 PARTITION BY toYYYYMMDD(minute)
-ORDER BY (campaign_id, minute, channel, status);
+ORDER BY (campaign_id, minute, channel, status)
+TTL minute + INTERVAL 90 DAY DELETE;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_campaign_minute_counts
 TO motor_rcs.campaign_minute_counts
@@ -62,7 +66,8 @@ CREATE TABLE IF NOT EXISTS motor_rcs.campaign_minute_stats
 )
 ENGINE = AggregatingMergeTree()
 PARTITION BY toYYYYMMDD(minute)
-ORDER BY (campaign_id, minute, channel, status);
+ORDER BY (campaign_id, minute, channel, status)
+TTL minute + INTERVAL 90 DAY DELETE;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_campaign_minute_stats
 TO motor_rcs.campaign_minute_stats
@@ -93,7 +98,8 @@ CREATE TABLE IF NOT EXISTS motor_rcs.hourly_billing_rollup
 )
 ENGINE = SummingMergeTree()
 PARTITION BY toYYYYMMDD(hour)
-ORDER BY (client_id, hour, channel, status, billing_type);
+ORDER BY (client_id, hour, channel, status, billing_type)
+TTL hour + INTERVAL 365 DAY DELETE;
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS motor_rcs.mv_hourly_billing_rollup
 TO motor_rcs.hourly_billing_rollup
