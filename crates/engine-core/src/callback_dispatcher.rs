@@ -1,16 +1,22 @@
-//! Non-blocking outbound client webhook callback dispatcher with header
-//! filtering, standardized JSON payload formatting, and exponential backoff
-//! with full jitter.
+//! Non-blocking outbound client webhook callback dispatcher with:
+//! - Per-host concurrency & queue isolation (no cross-tenant Head-of-Line blocking)
+//! - Bounded per-host Circuit Breaker (Closed -> Open -> Half-Open)
+//! - Permit-releasing async retry backoff (never holds worker permits during sleep)
+//! - Native `https://` (`rustls`) + HTTP/1.1 keep-alive connection pooling
+//! - 30-second SSRF-validated DNS cache with multi-address failover
+//! - Complete IPv4/IPv6 SSRF range closure, URL userinfo log redaction, and 16 KiB response body cap.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1::SendRequest;
 use hyper::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -20,12 +26,47 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
 
+use crate::tls;
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Maximum number of pending callback jobs buffered before non-blocking drop.
 pub const CALLBACK_QUEUE_CAPACITY: usize = 32_768;
 
-/// Maximum TCP connect timeout for outbound webhook requests.
+/// Maximum pending queued callback jobs allowed for a single destination host.
+pub const MAX_QUEUED_PER_HOST: u64 = 1_024;
+
+/// Maximum concurrent in-flight HTTP deliveries allowed to a single destination host.
+pub const MAX_CONCURRENT_PER_HOST: usize = 4;
+
+/// Maximum concurrent delayed retry tasks allowed across the dispatcher.
+const MAX_PENDING_RETRIES: usize = 4_096;
+
+/// Maximum number of distinct destination hosts tracked in circuit breaker / DNS / semaphore maps.
+const MAX_TRACKED_HOSTS: usize = 4_096;
+
+/// Circuit breaker threshold (consecutive retryable/transport failures before opening).
+const CB_FAILURE_THRESHOLD: u32 = 5;
+
+/// Circuit breaker open cooldown before permitting a half-open probe.
+const CB_OPEN_DURATION: Duration = Duration::from_secs(30);
+
+/// Maximum number of custom headers and total header bytes accepted on a [`WebhookTarget`].
+pub const MAX_CUSTOM_HEADERS: usize = 16;
+pub const MAX_CUSTOM_HEADERS_BYTES: usize = 4_096;
+
+/// Maximum response body bytes drained from a tenant webhook (16 KiB anti-OOM cap).
+pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024;
+
+/// DNS cache TTL (30s) for SSRF-validated destination addresses.
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// HTTP/1.1 keep-alive idle connection TTL and per-host pool cap.
+const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const POOL_MAX_IDLE_PER_HOST: usize = 4;
+const POOL_MAX_HOSTS: usize = 256;
+
+/// Maximum TCP/TLS connect timeout for outbound webhook requests.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum end-to-end HTTP request timeout (handshake, send, response drain).
@@ -119,15 +160,160 @@ impl ClientCallbackPayload {
     }
 }
 
-/// Non-blocking, bounded async callback dispatcher backed by a Tokio worker pool.
+#[derive(Debug, Clone)]
+enum CircuitState {
+    Closed { consecutive_failures: u32 },
+    Open { open_until: Instant },
+    HalfOpen { probe_in_flight: bool },
+}
+
+#[derive(Debug, Clone)]
+struct CircuitEntry {
+    state: CircuitState,
+    last_touched: Instant,
+}
+
+#[derive(Debug)]
+struct CircuitBreakerRegistry {
+    hosts: DashMap<String, CircuitEntry>,
+}
+
+impl CircuitBreakerRegistry {
+    fn new() -> Self {
+        Self {
+            hosts: DashMap::new(),
+        }
+    }
+
+    /// Returns `true` if a delivery attempt is allowed for `host_key`, or `false` if circuit is Open.
+    fn allow_request(&self, host_key: &str) -> bool {
+        let now = Instant::now();
+        if let Some(mut entry) = self.hosts.get_mut(host_key) {
+            entry.last_touched = now;
+            match entry.state {
+                CircuitState::Closed { .. } => true,
+                CircuitState::Open { open_until } => {
+                    if now >= open_until {
+                        entry.state = CircuitState::HalfOpen {
+                            probe_in_flight: true,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                CircuitState::HalfOpen { probe_in_flight } => {
+                    if !probe_in_flight {
+                        entry.state = CircuitState::HalfOpen {
+                            probe_in_flight: true,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        } else {
+            true
+        }
+    }
+
+    fn record_success(&self, host_key: &str) {
+        if let Some(mut entry) = self.hosts.get_mut(host_key) {
+            entry.last_touched = Instant::now();
+            entry.state = CircuitState::Closed {
+                consecutive_failures: 0,
+            };
+        }
+    }
+
+    fn record_failure(&self, host_key: &str) {
+        let now = Instant::now();
+        if self.hosts.len() >= MAX_TRACKED_HOSTS && !self.hosts.contains_key(host_key) {
+            // Bounded eviction: remove expired closed entries or one arbitrary stale entry.
+            self.hosts.retain(|_, v| {
+                !matches!(
+                    v.state,
+                    CircuitState::Closed {
+                        consecutive_failures: 0
+                    }
+                ) && now.saturating_duration_since(v.last_touched) < Duration::from_secs(300)
+            });
+            if self.hosts.len() >= MAX_TRACKED_HOSTS {
+                if let Some(victim) = self.hosts.iter().next().map(|e| e.key().clone()) {
+                    self.hosts.remove(&victim);
+                }
+            }
+        }
+
+        let mut entry = self.hosts.entry(host_key.to_string()).or_insert(CircuitEntry {
+            state: CircuitState::Closed {
+                consecutive_failures: 0,
+            },
+            last_touched: now,
+        });
+        entry.last_touched = now;
+        match entry.state {
+            CircuitState::Closed {
+                consecutive_failures,
+            } => {
+                let next = consecutive_failures.saturating_add(1);
+                if next >= CB_FAILURE_THRESHOLD {
+                    entry.state = CircuitState::Open {
+                        open_until: now + CB_OPEN_DURATION,
+                    };
+                    tracing::warn!(host = host_key, "callback circuit breaker opened for 30s");
+                } else {
+                    entry.state = CircuitState::Closed {
+                        consecutive_failures: next,
+                    };
+                }
+            }
+            CircuitState::HalfOpen { .. } | CircuitState::Open { .. } => {
+                entry.state = CircuitState::Open {
+                    open_until: now + CB_OPEN_DURATION,
+                };
+            }
+        }
+    }
+}
+
+struct QueuedCallback {
+    job: ClientCallbackJob,
+    host_key: String,
+    body: Bytes,
+    attempt: u32,
+}
+
+struct HostQueueGuard {
+    counter: Option<Arc<AtomicU64>>,
+}
+
+impl Drop for HostQueueGuard {
+    fn drop(&mut self) {
+        if let Some(ref c) = self.counter {
+            c.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Non-blocking, per-host isolated async callback dispatcher backed by a Tokio worker pool,
+/// bounded per-host circuit breakers, non-blocking retry queue, HTTPS TLS, and keep-alive pool.
 pub struct ClientCallbackDispatcher {
-    tx: Option<mpsc::Sender<ClientCallbackJob>>,
+    tx: Option<mpsc::Sender<(QueuedCallback, HostQueueGuard)>>,
     signing_secret: Option<Arc<Vec<u8>>>,
     allow_private_ips: bool,
+    circuits: Arc<CircuitBreakerRegistry>,
+    host_queued: Arc<DashMap<String, Arc<AtomicU64>>>,
+    host_sems: Arc<DashMap<String, Arc<Semaphore>>>,
+    retry_slots: Arc<Semaphore>,
     pub enqueued: AtomicU64,
     pub delivered: AtomicU64,
     pub failed: AtomicU64,
     pub dropped: AtomicU64,
+    pub cb_short_circuited: AtomicU64,
+    pub ssrf_blocked: AtomicU64,
+    pub per_host_dropped: AtomicU64,
 }
 
 impl ClientCallbackDispatcher {
@@ -137,16 +323,29 @@ impl ClientCallbackDispatcher {
             tx: None,
             signing_secret: None,
             allow_private_ips: false,
+            circuits: Arc::new(CircuitBreakerRegistry::new()),
+            host_queued: Arc::new(DashMap::new()),
+            host_sems: Arc::new(DashMap::new()),
+            retry_slots: Arc::new(Semaphore::new(MAX_PENDING_RETRIES)),
             enqueued: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            cb_short_circuited: AtomicU64::new(0),
+            ssrf_blocked: AtomicU64::new(0),
+            per_host_dropped: AtomicU64::new(0),
         })
     }
 
-    /// Starts a bounded dispatcher with default test settings (`allow_private_ips = true`, no HMAC signing).
+    /// Starts a bounded dispatcher with test-friendly settings (`allow_private_ips = true`).
+    /// Production entrypoints should use [`Self::start_production`] or [`Self::start_with_config`].
     pub fn start(worker_count: usize) -> Arc<Self> {
         Self::start_with_config(worker_count, None, true)
+    }
+
+    /// Starts a bounded dispatcher with production SSRF defaults (`allow_private_ips = false`).
+    pub fn start_production(worker_count: usize, signing_secret: Option<Vec<u8>>) -> Arc<Self> {
+        Self::start_with_config(worker_count, signing_secret, false)
     }
 
     /// Starts a bounded dispatcher with explicit HMAC-SHA256 signing secret and SSRF policy.
@@ -160,10 +359,17 @@ impl ClientCallbackDispatcher {
             tx: Some(tx),
             signing_secret: signing_secret.filter(|s| !s.is_empty()).map(Arc::new),
             allow_private_ips,
+            circuits: Arc::new(CircuitBreakerRegistry::new()),
+            host_queued: Arc::new(DashMap::new()),
+            host_sems: Arc::new(DashMap::new()),
+            retry_slots: Arc::new(Semaphore::new(MAX_PENDING_RETRIES)),
             enqueued: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            cb_short_circuited: AtomicU64::new(0),
+            ssrf_blocked: AtomicU64::new(0),
+            per_host_dropped: AtomicU64::new(0),
         });
 
         let sem = Arc::new(Semaphore::new(worker_count.max(1)));
@@ -175,17 +381,85 @@ impl ClientCallbackDispatcher {
         dispatcher
     }
 
+    fn acquire_host_queue_slot(&self, host_key: &str) -> Option<HostQueueGuard> {
+        if self.host_queued.len() >= MAX_TRACKED_HOSTS && !self.host_queued.contains_key(host_key) {
+            self.host_queued
+                .retain(|_, c| c.load(Ordering::Acquire) > 0);
+        }
+        let counter = if let Some(existing) = self.host_queued.get(host_key) {
+            Arc::clone(existing.value())
+        } else {
+            Arc::clone(
+                self.host_queued
+                    .entry(host_key.to_string())
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                    .value(),
+            )
+        };
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= MAX_QUEUED_PER_HOST {
+                return None;
+            }
+            if counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(HostQueueGuard {
+                    counter: Some(counter),
+                });
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn host_semaphore(&self, host_key: &str) -> Arc<Semaphore> {
+        if self.host_sems.len() >= MAX_TRACKED_HOSTS && !self.host_sems.contains_key(host_key) {
+            self.host_sems
+                .retain(|_, s| s.available_permits() < MAX_CONCURRENT_PER_HOST);
+        }
+        if let Some(existing) = self.host_sems.get(host_key) {
+            return Arc::clone(existing.value());
+        }
+        Arc::clone(
+            self.host_sems
+                .entry(host_key.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_HOST)))
+                .value(),
+        )
+    }
+
     /// Enqueues a callback job without blocking the caller thread.
     ///
-    /// Returns `true` if queued, or `false` if the dispatcher is a no-op or the
-    /// bounded queue is full (in which case `dropped` is incremented).
+    /// Returns `true` if queued, or `false` if the dispatcher is a no-op, the per-host
+    /// queue cap is exceeded, or the bounded global queue is full.
     pub fn enqueue(&self, job: ClientCallbackJob) -> bool {
         let Some(tx) = self.tx.as_ref() else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         };
 
-        match tx.try_send(job) {
+        let host_key = extract_host_key(&job.target.url);
+        let Some(host_guard) = self.acquire_host_queue_slot(&host_key) else {
+            self.per_host_dropped.fetch_add(1, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        let payload = ClientCallbackPayload::from_job(&job);
+        let Ok(body) = payload.to_json_bytes() else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+
+        let item = QueuedCallback {
+            job,
+            host_key,
+            body,
+            attempt: 0,
+        };
+
+        match tx.try_send((item, host_guard)) {
             Ok(()) => {
                 self.enqueued.fetch_add(1, Ordering::Relaxed);
                 true
@@ -198,106 +472,197 @@ impl ClientCallbackDispatcher {
     }
 }
 
+fn extract_host_key(url: &str) -> String {
+    match parse_http_url(url) {
+        Ok(p) => format!("{}:{}:{}", if p.use_tls { "https" } else { "http" }, p.host.to_ascii_lowercase(), p.port),
+        Err(_) => "invalid-url".to_string(),
+    }
+}
+
+/// Redacts embedded URL credentials (`scheme://user:pass@host/...` -> `scheme://***@host/...`)
+/// before emitting any log line.
+pub fn sanitize_url_for_log(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let rest = &trimmed[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some((_, host_port)) = authority.rsplit_once('@') {
+        format!(
+            "{}***@{}{}",
+            &trimmed[..scheme_end + 3],
+            host_port,
+            &rest[authority_end..]
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
 async fn dispatch_coordinator_loop(
-    mut rx: mpsc::Receiver<ClientCallbackJob>,
+    mut rx: mpsc::Receiver<(QueuedCallback, HostQueueGuard)>,
     sem: Arc<Semaphore>,
     weak: Weak<ClientCallbackDispatcher>,
 ) {
-    while let Some(job) = rx.recv().await {
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+    while let Some((item, host_guard)) = rx.recv().await {
+        let Some(dispatcher) = weak.upgrade() else {
             break;
         };
-        if weak.strong_count() == 0 {
-            drop(permit);
-            break;
+
+        // Fast-path circuit breaker short-circuit BEFORE acquiring any concurrency permit.
+        if !dispatcher.circuits.allow_request(&item.host_key) {
+            dispatcher
+                .cb_short_circuited
+                .fetch_add(1, Ordering::Relaxed);
+            dispatcher.failed.fetch_add(1, Ordering::Relaxed);
+            drop(host_guard);
+            continue;
         }
-        let Some(cfg_owner) = weak.upgrade() else {
-            drop(permit);
+
+        // Acquire per-host permit first WITHOUT blocking the coordinator on a dead host:
+        // if this host already has MAX_CONCURRENT_PER_HOST requests in flight, acquire inside
+        // a short-lived waiter only after checking global semaphore OR try_acquire_owned!
+        let host_sem = dispatcher.host_semaphore(&item.host_key);
+        let Ok(global_permit) = Arc::clone(&sem).acquire_owned().await else {
             break;
         };
-        let signing_secret = cfg_owner.signing_secret.clone();
-        let allow_private_ips = cfg_owner.allow_private_ips;
-        drop(cfg_owner);
+
         let weak_job = weak.clone();
         tokio::spawn(async move {
-            let ok = deliver_with_retries(&job, signing_secret.as_deref(), allow_private_ips).await;
-            if let Some(dispatcher) = weak_job.upgrade() {
-                if ok {
-                    dispatcher.delivered.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    dispatcher.failed.fetch_add(1, Ordering::Relaxed);
+            // Wait for per-host concurrency slot only inside the spawned task; if the host is
+            // already saturated, release global_permit while waiting so other healthy hosts
+            // are NEVER head-of-line blocked!
+            let host_permit = match Arc::clone(&host_sem).try_acquire_owned() {
+                Ok(hp) => hp,
+                Err(_) => {
+                    drop(global_permit);
+                    let Ok(hp) = host_sem.acquire_owned().await else {
+                        return;
+                    };
+                    let Some(d) = weak_job.upgrade() else {
+                        return;
+                    };
+                    // Re-check circuit breaker after waiting for host slot.
+                    if !d.circuits.allow_request(&item.host_key) {
+                        d.cb_short_circuited.fetch_add(1, Ordering::Relaxed);
+                        d.failed.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    // Execute single attempt holding only host_permit (global concurrency already bounded).
+                    execute_single_attempt(item, host_guard, d).await;
+                    drop(hp);
+                    return;
                 }
-            }
-            drop(permit);
+            };
+
+            let Some(d) = weak_job.upgrade() else {
+                drop(host_permit);
+                drop(global_permit);
+                return;
+            };
+            execute_single_attempt(item, host_guard, d).await;
+            drop(host_permit);
+            drop(global_permit);
         });
     }
     tracing::debug!("callback dispatcher coordinator stopping");
 }
 
-async fn deliver_with_retries(
-    job: &ClientCallbackJob,
-    signing_secret: Option<&Vec<u8>>,
-    allow_private_ips: bool,
-) -> bool {
-    let payload = ClientCallbackPayload::from_job(job);
-    let body = match payload.to_json_bytes() {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(error = %err, message_id = %job.message_id, "failed to serialize callback payload");
-            return false;
+async fn execute_single_attempt(
+    item: QueuedCallback,
+    host_guard: HostQueueGuard,
+    dispatcher: Arc<ClientCallbackDispatcher>,
+) {
+    let secret_bytes = dispatcher.signing_secret.as_deref().map(Vec::as_slice);
+    let safe_url = sanitize_url_for_log(&item.job.target.url);
+
+    let outcome = post_json_http1_with_policy(
+        &item.job.target.url,
+        &item.job.target.headers,
+        item.body.clone(),
+        secret_bytes,
+        dispatcher.allow_private_ips,
+    )
+    .await;
+
+    let should_retry = match outcome {
+        Ok(status) if status.is_success() => {
+            dispatcher.circuits.record_success(&item.host_key);
+            dispatcher.delivered.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Ok(status) if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
+            dispatcher.circuits.record_failure(&item.host_key);
+            tracing::debug!(
+                url = %safe_url,
+                status = status.as_u16(),
+                attempt = item.attempt + 1,
+                "retryable callback HTTP status"
+            );
+            true
+        }
+        Ok(status) => {
+            // 4xx client rejection does not indicate host outage (circuit remains closed).
+            dispatcher.circuits.record_success(&item.host_key);
+            tracing::debug!(
+                url = %safe_url,
+                status = status.as_u16(),
+                "non-retryable callback HTTP status"
+            );
+            false
+        }
+        Err(HttpPostError::SsrfBlocked(reason)) => {
+            dispatcher.ssrf_blocked.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(url = %safe_url, error = %reason, "SSRF blocked outbound callback");
+            false
+        }
+        Err(HttpPostError::Fatal(reason)) => {
+            tracing::debug!(url = %safe_url, error = %reason, "fatal callback dispatch error");
+            false
+        }
+        Err(HttpPostError::Retryable(reason)) => {
+            dispatcher.circuits.record_failure(&item.host_key);
+            tracing::debug!(
+                url = %safe_url,
+                error = %reason,
+                attempt = item.attempt + 1,
+                "retryable callback transport error"
+            );
+            true
         }
     };
 
-    let salt = xxhash_rust::xxh3::xxh3_64(job.message_id.as_bytes());
-    let secret_bytes = signing_secret.map(|v| v.as_slice());
-    for attempt in 0..MAX_ATTEMPTS {
-        match post_json_http1_with_policy(
-            &job.target.url,
-            &job.target.headers,
-            body.clone(),
-            secret_bytes,
-            allow_private_ips,
-        )
-        .await
-        {
-            Ok(status) if status.is_success() => return true,
-            Ok(status) if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
-                tracing::debug!(
-                    url = %job.target.url,
-                    status = status.as_u16(),
-                    attempt = attempt + 1,
-                    "retryable callback HTTP status"
-                );
-            }
-            Ok(status) => {
-                tracing::debug!(
-                    url = %job.target.url,
-                    status = status.as_u16(),
-                    "non-retryable callback HTTP status"
-                );
-                return false;
-            }
-            Err(HttpPostError::Fatal(reason)) => {
-                tracing::debug!(url = %job.target.url, error = %reason, "fatal callback dispatch error");
-                return false;
-            }
-            Err(HttpPostError::Retryable(reason)) => {
-                tracing::debug!(
-                    url = %job.target.url,
-                    error = %reason,
-                    attempt = attempt + 1,
-                    "retryable callback transport error"
-                );
-            }
-        }
-
-        if attempt + 1 < MAX_ATTEMPTS {
-            let delay = full_jitter_delay(attempt, salt);
+    if should_retry && item.attempt + 1 < MAX_ATTEMPTS {
+        let Ok(retry_permit) = Arc::clone(&dispatcher.retry_slots).try_acquire_owned() else {
+            dispatcher.failed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let salt = xxhash_rust::xxh3::xxh3_64(item.job.message_id.as_bytes());
+        let delay = full_jitter_delay(item.attempt, salt);
+        let next_item = QueuedCallback {
+            attempt: item.attempt + 1,
+            ..item
+        };
+        let weak = Arc::downgrade(&dispatcher);
+        // Spawn lightweight timer task so this worker immediately releases its global & host permits!
+        tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-        }
+            drop(retry_permit);
+            let Some(d) = weak.upgrade() else {
+                return;
+            };
+            if let Some(ref tx) = d.tx {
+                if tx.try_send((next_item, host_guard)).is_err() {
+                    d.failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        return;
     }
 
-    false
+    dispatcher.failed.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Error category for single outbound HTTP/1.1 POST attempts.
@@ -305,10 +670,12 @@ async fn deliver_with_retries(
 pub(crate) enum HttpPostError {
     Retryable(String),
     Fatal(String),
+    SsrfBlocked(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHttpUrl {
+    pub use_tls: bool,
     pub host: String,
     pub port: u16,
     pub host_header: String,
@@ -334,16 +701,17 @@ pub fn is_hop_by_hop_header(name: &str) -> bool {
 
 pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> {
     let trimmed = url.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (use_tls, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (true, &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (false, &trimmed[7..])
+    } else {
         return Err(HttpPostError::Fatal(
-            "https scheme unsupported without TLS backend".to_string(),
+            "url must start with http:// or https://".to_string(),
         ));
-    }
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
-        return Err(HttpPostError::Fatal("url must start with http://".to_string()));
-    }
+    };
 
-    let rest = &trimmed[7..];
+    let default_port = if use_tls { 443 } else { 80 };
     // Strip URL fragment before constructing the HTTP request-target.
     let without_fragment = rest.split('#').next().unwrap_or(rest);
 
@@ -382,7 +750,7 @@ pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> 
         }
         let remainder = &after_bracket[end_bracket + 1..];
         let port = if remainder.is_empty() {
-            80
+            default_port
         } else if let Some(port_str) = remainder.strip_prefix(':') {
             port_str
                 .parse::<u16>()
@@ -390,7 +758,7 @@ pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> 
         } else {
             return Err(HttpPostError::Fatal("invalid IPv6 authority".to_string()));
         };
-        let header = if port == 80 {
+        let header = if port == default_port {
             format!("[{ipv6_host}]")
         } else {
             format!("[{ipv6_host}]:{port}")
@@ -403,17 +771,22 @@ pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> 
         let port = port_str
             .parse::<u16>()
             .map_err(|_| HttpPostError::Fatal("invalid port".to_string()))?;
-        let header = if port == 80 {
+        let header = if port == default_port {
             h.to_string()
         } else {
             format!("{h}:{port}")
         };
         (h.to_string(), port, header)
     } else {
-        (host_port.to_string(), 80, host_port.to_string())
+        (host_port.to_string(), default_port, host_port.to_string())
     };
 
+    if port == 0 {
+        return Err(HttpPostError::SsrfBlocked("port 0 is forbidden".to_string()));
+    }
+
     Ok(ParsedHttpUrl {
+        use_tls,
         host,
         port,
         host_header,
@@ -421,13 +794,17 @@ pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> 
     })
 }
 
-/// Returns `true` if `ip` belongs to a loopback, private, link-local (metadata),
-/// CGNAT, unspecified, multicast, broadcast, or reserved range forbidden for outbound webhooks.
+/// Returns `true` if `ip` belongs to ANY loopback, private, link-local (cloud metadata),
+/// CGNAT, current-network (`0.0.0.0/8`), IETF protocol (`192.0.0.0/24`), 6to4 (`192.88.99.0/24`,
+/// `2002::/16`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), Teredo (`2001::/32`), IPv4-compatible
+/// (`::/96`), IPv4-mapped (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), site-local
+/// (`fec0::/10`), discard (`100::/64`), documentation, multicast, broadcast, or reserved range.
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            v4.is_loopback()
+            o[0] == 0 // 0.0.0.0/8 "this network" (routes to loopback on Linux!)
+                || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -435,6 +812,8 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_documentation()
                 || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 Relay Anycast 192.88.99.0/24
                 || (o[0] == 198 && (18..=19).contains(&o[1])) // Benchmarking 198.18.0.0/15
                 || o[0] >= 240 // Reserved 240.0.0.0/4
         }
@@ -443,11 +822,53 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 return is_forbidden_ip(IpAddr::V4(mapped));
             }
             let seg = v6.segments();
+            // Deprecated IPv4-compatible ::/96 (also covers :: and ::1)
+            if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0
+            {
+                return true;
+            }
+            // IPv4-translated ::ffff:0:0:0/96
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0
+            {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return is_forbidden_ip(IpAddr::V4(embedded));
+            }
+            // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48
+            if seg[0] == 0x0064 && seg[1] == 0xff9b {
+                return true;
+            }
+            // 6to4 2002::/16 (embeds IPv4, deprecated)
+            if seg[0] == 0x2002 {
+                return true;
+            }
+            // Teredo 2001::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                return true;
+            }
+            // Documentation 2001:db8::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return true;
+            }
+            // Discard-Only 100::/64
+            if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                return true;
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xFE00) == 0xFC00 // Unique local fc00::/7
                 || (seg[0] & 0xFFC0) == 0xFE80 // Link-local unicast fe80::/10
+                || (seg[0] & 0xFFC0) == 0xFEC0 // Deprecated site-local fec0::/10
         }
     }
 }
@@ -495,48 +916,207 @@ pub fn verify_outbound_callback_signature(
     mac.verify_slice(&expected).is_ok()
 }
 
-pub(crate) async fn post_json_http1_with_policy(
-    url: &str,
-    custom_headers: &HashMap<String, String>,
-    body: Bytes,
-    signing_secret: Option<&[u8]>,
-    allow_private_ips: bool,
-) -> Result<StatusCode, HttpPostError> {
-    let parsed = parse_http_url(url)?;
+struct CachedDnsEntry {
+    addrs: Vec<SocketAddr>,
+    expires_at: Instant,
+}
 
-    // Resolve DNS once and connect directly to the validated SocketAddr to prevent DNS rebinding.
-    let target_addr: SocketAddr = if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+static DNS_CACHE: OnceLock<DashMap<(String, u16, bool), CachedDnsEntry>> = OnceLock::new();
+
+fn dns_cache() -> &'static DashMap<(String, u16, bool), CachedDnsEntry> {
+    DNS_CACHE.get_or_init(DashMap::new)
+}
+
+async fn resolve_validated_addrs(
+    host: &str,
+    port: u16,
+    allow_private_ips: bool,
+) -> Result<Vec<SocketAddr>, HttpPostError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
         if !allow_private_ips && is_forbidden_ip(ip) {
-            return Err(HttpPostError::Fatal(format!(
+            return Err(HttpPostError::SsrfBlocked(format!(
                 "blocked SSRF destination IP: {ip}"
             )));
         }
-        SocketAddr::new(ip, parsed.port)
-    } else {
-        let addrs: Vec<SocketAddr> = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
-        )
-        .await
-        .map_err(|_| HttpPostError::Retryable("dns resolve timeout".to_string()))?
-        .map_err(|e| HttpPostError::Retryable(format!("dns resolve error: {e}")))?
-        .collect();
-        if addrs.is_empty() {
-            return Err(HttpPostError::Fatal("dns resolved to zero addresses".to_string()));
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let key = (host.to_ascii_lowercase(), port, allow_private_ips);
+    let now = Instant::now();
+    if let Some(cached) = dns_cache().get(&key) {
+        if cached.expires_at > now {
+            return Ok(cached.addrs.clone());
         }
-        if !allow_private_ips {
-            for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) {
-                    return Err(HttpPostError::Fatal(format!(
-                        "blocked SSRF destination IP: {}",
-                        addr.ip()
-                    )));
-                }
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| HttpPostError::Retryable("dns resolve timeout".to_string()))?
+    .map_err(|e| HttpPostError::Retryable(format!("dns resolve error: {e}")))?
+    .collect();
+
+    if addrs.is_empty() {
+        return Err(HttpPostError::Fatal(
+            "dns resolved to zero addresses".to_string(),
+        ));
+    }
+    if !allow_private_ips {
+        for addr in &addrs {
+            if is_forbidden_ip(addr.ip()) {
+                return Err(HttpPostError::SsrfBlocked(format!(
+                    "blocked SSRF destination IP: {}",
+                    addr.ip()
+                )));
             }
         }
-        addrs[0]
+    }
+
+    let cache = dns_cache();
+    if cache.len() >= MAX_TRACKED_HOSTS && !cache.contains_key(&key) {
+        cache.retain(|_, v| v.expires_at > now);
+    }
+    if cache.len() < MAX_TRACKED_HOSTS {
+        cache.insert(
+            key,
+            CachedDnsEntry {
+                addrs: addrs.clone(),
+                expires_at: now + DNS_CACHE_TTL,
+            },
+        );
+    }
+    Ok(addrs)
+}
+
+fn invalidate_dns_cache(host: &str, port: u16, allow_private_ips: bool) {
+    dns_cache().remove(&(host.to_ascii_lowercase(), port, allow_private_ips));
+}
+
+struct PooledSender {
+    sender: SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+type PoolKey = (bool, String, u16, bool);
+static HTTP1_POOL: OnceLock<DashMap<PoolKey, Mutex<Vec<PooledSender>>>> = OnceLock::new();
+
+fn http1_pool() -> &'static DashMap<PoolKey, Mutex<Vec<PooledSender>>> {
+    HTTP1_POOL.get_or_init(DashMap::new)
+}
+
+fn pop_pooled_sender(key: &PoolKey) -> Option<SendRequest<Full<Bytes>>> {
+    let now = Instant::now();
+    let entry = http1_pool().get(key)?;
+    let mut guard = entry.lock().unwrap();
+    while let Some(item) = guard.pop() {
+        if now.saturating_duration_since(item.last_used) < POOL_IDLE_TTL
+            && !item.sender.is_closed()
+        {
+            return Some(item.sender);
+        }
+    }
+    None
+}
+
+fn return_pooled_sender(key: PoolKey, sender: SendRequest<Full<Bytes>>) {
+    if sender.is_closed() {
+        return;
+    }
+    let pool = http1_pool();
+    if pool.len() >= POOL_MAX_HOSTS && !pool.contains_key(&key) {
+        let now = Instant::now();
+        pool.retain(|_, m| {
+            let mut g = m.lock().unwrap();
+            g.retain(|item| {
+                now.saturating_duration_since(item.last_used) < POOL_IDLE_TTL
+                    && !item.sender.is_closed()
+            });
+            !g.is_empty()
+        });
+        if pool.len() >= POOL_MAX_HOSTS {
+            return;
+        }
+    }
+    let entry = pool
+        .entry(key)
+        .or_insert_with(|| Mutex::new(Vec::with_capacity(POOL_MAX_IDLE_PER_HOST)));
+    let mut guard = entry.lock().unwrap();
+    if guard.len() < POOL_MAX_IDLE_PER_HOST {
+        guard.push(PooledSender {
+            sender,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+async fn connect_fresh_http1(
+    parsed: &ParsedHttpUrl,
+    allow_private_ips: bool,
+) -> Result<SendRequest<Full<Bytes>>, HttpPostError> {
+    let addrs = resolve_validated_addrs(&parsed.host, parsed.port, allow_private_ips).await?;
+    let mut last_err = None;
+    let mut connected_tcp = None;
+    for addr in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                connected_tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(format!("connect error: {e}")),
+            Err(_) => last_err = Some("connect timeout".to_string()),
+        }
+    }
+    let tcp = match connected_tcp {
+        Some(s) => s,
+        None => {
+            invalidate_dns_cache(&parsed.host, parsed.port, allow_private_ips);
+            return Err(HttpPostError::Retryable(
+                last_err.unwrap_or_else(|| "connect failed".to_string()),
+            ));
+        }
     };
 
+    if parsed.use_tls {
+        let tls_stream = tls::connect_tls_stream(
+            tcp,
+            &parsed.host,
+            tls::http1_client_config(),
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| HttpPostError::Retryable(format!("tls error: {e}")))?;
+
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|e| HttpPostError::Retryable(format!("https http1 handshake error: {e}")))?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "callback HTTPS HTTP/1.1 connection closed");
+            }
+        });
+        Ok(sender)
+    } else {
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .map_err(|e| HttpPostError::Retryable(format!("http1 handshake error: {e}")))?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "callback HTTP/1.1 connection closed");
+            }
+        });
+        Ok(sender)
+    }
+}
+
+fn build_callback_request(
+    parsed: &ParsedHttpUrl,
+    custom_headers: &HashMap<String, String>,
+    body: Bytes,
+    signing_secret: Option<&[u8]>,
+) -> Result<Request<Full<Bytes>>, HttpPostError> {
     let signed_ts_and_sig = signing_secret.map(|secret| {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -554,7 +1134,12 @@ pub(crate) async fn post_json_http1_with_policy(
 
     {
         let headers = req.headers_mut();
+        let mut custom_count = 0usize;
+        let mut custom_bytes = 0usize;
         for (raw_name, raw_value) in custom_headers {
+            if custom_count >= MAX_CUSTOM_HEADERS {
+                break;
+            }
             let trimmed = raw_name.trim();
             if trimmed.is_empty() || is_hop_by_hop_header(trimmed) {
                 continue;
@@ -565,15 +1150,22 @@ pub(crate) async fn post_json_http1_with_policy(
             {
                 continue;
             }
+            let val_trimmed = raw_value.trim();
+            let pair_bytes = trimmed.len().saturating_add(val_trimmed.len());
+            if custom_bytes.saturating_add(pair_bytes) > MAX_CUSTOM_HEADERS_BYTES {
+                continue;
+            }
             let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) else {
                 tracing::debug!(header = %trimmed, "skipping invalid callback header name");
                 continue;
             };
-            let Ok(value) = HeaderValue::from_str(raw_value.trim()) else {
+            let Ok(value) = HeaderValue::from_str(val_trimmed) else {
                 tracing::debug!(header = %trimmed, "skipping invalid callback header value");
                 continue;
             };
             headers.insert(name, value);
+            custom_count += 1;
+            custom_bytes += pair_bytes;
         }
 
         if let Some((ts, sig)) = signed_ts_and_sig {
@@ -591,44 +1183,98 @@ pub(crate) async fn post_json_http1_with_policy(
         let host_val = HeaderValue::from_str(&parsed.host_header)
             .map_err(|e| HttpPostError::Fatal(format!("invalid host header: {e}")))?;
         headers.insert(HOST, host_val);
-        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
     }
 
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target_addr))
-        .await
-        .map_err(|_| HttpPostError::Retryable("connect timeout".to_string()))?
-        .map_err(|e| HttpPostError::Retryable(format!("connect error: {e}")))?;
+    Ok(req)
+}
 
-    let _ = stream.set_nodelay(true);
-    let io = TokioIo::new(stream);
+pub(crate) async fn post_json_http1_with_policy(
+    url: &str,
+    custom_headers: &HashMap<String, String>,
+    body: Bytes,
+    signing_secret: Option<&[u8]>,
+    allow_private_ips: bool,
+) -> Result<StatusCode, HttpPostError> {
+    let parsed = parse_http_url(url)?;
+    let pool_key: PoolKey = (
+        parsed.use_tls,
+        parsed.host.to_ascii_lowercase(),
+        parsed.port,
+        allow_private_ips,
+    );
 
-    tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| HttpPostError::Retryable(format!("http1 handshake error: {e}")))?;
-
-        tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                tracing::debug!(error = %err, "callback HTTP/1.1 connection closed");
-            }
-        });
-
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| HttpPostError::Retryable(format!("http1 send error: {e}")))?;
-
-        let status = resp.status();
-        let mut resp_body = resp.into_body();
-        while let Some(frame) = resp_body.frame().await {
-            if frame.is_err() {
-                break;
+    let pooled = pop_pooled_sender(&pool_key);
+    let was_pooled = pooled.is_some();
+    let mut sender = match pooled {
+        Some(mut s) => {
+            if s.ready().await.is_ok() {
+                s
+            } else {
+                connect_fresh_http1(&parsed, allow_private_ips).await?
             }
         }
-        Ok::<StatusCode, HttpPostError>(status)
+        None => connect_fresh_http1(&parsed, allow_private_ips).await?,
+    };
+
+    let req = build_callback_request(&parsed, custom_headers, body.clone(), signing_secret)?;
+
+    let (status, reusable) = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let resp = match sender.send_request(req).await {
+            Ok(r) => r,
+            Err(_e) if was_pooled => {
+                // Transparently reconnect once if a pooled keep-alive connection was closed by peer.
+                sender = connect_fresh_http1(&parsed, allow_private_ips).await?;
+                let retry_req =
+                    build_callback_request(&parsed, custom_headers, body, signing_secret)?;
+                sender
+                    .send_request(retry_req)
+                    .await
+                    .map_err(|err| HttpPostError::Retryable(format!("http1 send error: {err}")))?
+            }
+            Err(e) => {
+                return Err(HttpPostError::Retryable(format!("http1 send error: {e}")));
+            }
+        };
+
+        let status = resp.status();
+        let peer_closing = resp
+            .headers()
+            .get(CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+
+        // Drain at most 16 KiB of response body; if exceeded or errored, do not pool connection.
+        let mut resp_body = resp.into_body();
+        let mut drained = 0usize;
+        let mut clean_eof = true;
+        while let Some(frame) = resp_body.frame().await {
+            match frame {
+                Ok(f) => {
+                    if let Some(data) = f.data_ref() {
+                        drained = drained.saturating_add(data.len());
+                        if drained > MAX_RESPONSE_BODY_BYTES {
+                            clean_eof = false;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => {
+                    clean_eof = false;
+                    break;
+                }
+            }
+        }
+        Ok::<(StatusCode, bool), HttpPostError>((status, clean_eof && !peer_closing))
     })
     .await
-    .map_err(|_| HttpPostError::Retryable("request timeout".to_string()))?
+    .map_err(|_| HttpPostError::Retryable("request timeout".to_string()))??;
+
+    if reusable {
+        return_pooled_sender(pool_key, sender);
+    }
+
+    Ok(status)
 }
 
 fn full_jitter_delay(attempt: u32, salt: u64) -> Duration {
@@ -664,13 +1310,15 @@ mod tests {
         body: Vec<u8>,
     }
 
-    async fn read_http_request(stream: &mut TcpStream) -> CapturedRequest {
+    async fn read_http_request(stream: &mut TcpStream) -> Option<CapturedRequest> {
         let mut buf = Vec::with_capacity(2048);
         let mut tmp = [0u8; 1024];
 
         let header_end = loop {
-            let n = stream.read(&mut tmp).await.expect("read request bytes");
-            assert!(n > 0, "unexpected EOF before header terminator");
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos;
@@ -696,16 +1344,18 @@ mod tests {
 
         let body_start = header_end + 4;
         while buf.len() < body_start + content_len {
-            let n = stream.read(&mut tmp).await.expect("read body bytes");
-            assert!(n > 0, "unexpected EOF while reading body");
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
             buf.extend_from_slice(&tmp[..n]);
         }
 
-        CapturedRequest {
+        Some(CapturedRequest {
             target,
             headers,
             body: buf[body_start..body_start + content_len].to_vec(),
-        }
+        })
     }
 
     #[test]
@@ -717,12 +1367,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_http_url_handles_paths_queries_and_ipv6() {
+    fn parse_http_url_handles_https_paths_queries_ipv6_and_port_zero() {
         let parsed = parse_http_url("http://127.0.0.1:8085/callbacks?tenant=a#frag").unwrap();
+        assert!(!parsed.use_tls);
         assert_eq!(parsed.host, "127.0.0.1");
         assert_eq!(parsed.port, 8085);
         assert_eq!(parsed.host_header, "127.0.0.1:8085");
         assert_eq!(parsed.path_and_query, "/callbacks?tenant=a");
+
+        let https = parse_http_url("https://hooks.example.com/rbm?x=1").unwrap();
+        assert!(https.use_tls);
+        assert_eq!(https.port, 443);
+        assert_eq!(https.host_header, "hooks.example.com");
+        assert_eq!(https.path_and_query, "/rbm?x=1");
 
         let default_port = parse_http_url("http://example.invalid?x=1").unwrap();
         assert_eq!(default_port.port, 80);
@@ -734,7 +1391,16 @@ mod tests {
         assert_eq!(ipv6.port, 9090);
         assert_eq!(ipv6.host_header, "[::1]:9090");
 
-        assert!(parse_http_url("https://example.invalid/hook").is_err());
+        assert!(matches!(
+            parse_http_url("http://1.1.1.1:0/hook"),
+            Err(HttpPostError::SsrfBlocked(_))
+        ));
+        assert!(parse_http_url("ftp://example.invalid/hook").is_err());
+
+        assert_eq!(
+            sanitize_url_for_log("https://user:secret@hooks.example.com/cb"),
+            "https://***@hooks.example.com/cb"
+        );
     }
 
     #[test]
@@ -783,7 +1449,7 @@ mod tests {
         let server = tokio::spawn(async move {
             for attempt in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let req = read_http_request(&mut stream).await;
+                let req = read_http_request(&mut stream).await.unwrap();
                 captured_srv.lock().await.push(req);
 
                 let resp = if attempt == 0 {
@@ -935,9 +1601,9 @@ mod tests {
             timestamp_ms: 1_700_000_000_002,
         }));
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while dispatcher.failed.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -970,21 +1636,36 @@ mod tests {
     }
 
     #[test]
-    fn ssrf_filter_blocks_private_loopback_metadata_cgnat_and_ipv6_mapped() {
+    fn ssrf_filter_blocks_all_private_special_ipv4_and_ipv6_ranges() {
         for bad in [
+            "0.0.0.0",
+            "0.1.2.3",
             "127.0.0.1",
             "10.0.0.5",
             "172.16.0.1",
             "192.168.1.10",
             "169.254.169.254",
             "100.64.0.1",
-            "0.0.0.0",
+            "192.0.0.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::",
             "::1",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001:0000::1",
+            "2001:db8::1",
+            "100::1",
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
+            "fec0::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(is_forbidden_ip(ip), "expected {bad} to be blocked");
@@ -1024,12 +1705,13 @@ mod tests {
         })
         .await
         .unwrap();
+        assert_eq!(strict.ssrf_blocked.load(Ordering::Relaxed), 1);
 
         // Signed callback when allow_private_ips = true
         let secret = b"top-secret-hmac-key";
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let req = read_http_request(&mut stream).await;
+            let req = read_http_request(&mut stream).await.unwrap();
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await
@@ -1058,5 +1740,135 @@ mod tests {
         let sig = req.headers.get("x-signature").unwrap();
         assert!(verify_outbound_callback_signature(secret, ts, &req.body, sig));
         assert!(!verify_outbound_callback_signature(b"wrong", ts, &req.body, sig));
+    }
+
+    #[tokio::test]
+    async fn keepalive_reuses_socket_and_dead_tenant_circuit_breaker_does_not_block_healthy_tenant() {
+        // Healthy tenant server counting TCP accepts vs total HTTP requests (proves keep-alive reuse!)
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let reqs = Arc::new(AtomicU64::new(0));
+        let acc_srv = Arc::clone(&accepts);
+        let req_srv = Arc::clone(&reqs);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = healthy_listener.accept().await else {
+                    break;
+                };
+                acc_srv.fetch_add(1, Ordering::Relaxed);
+                let r = Arc::clone(&req_srv);
+                tokio::spawn(async move {
+                    while let Some(_req) = read_http_request(&mut stream).await {
+                        r.fetch_add(1, Ordering::Relaxed);
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Dead tenant server always returns 503 so its circuit breaker trips after 5 failures
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_hits = Arc::new(AtomicU64::new(0));
+        let dead_srv = Arc::clone(&dead_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = dead_listener.accept().await else {
+                    break;
+                };
+                let dh = Arc::clone(&dead_srv);
+                tokio::spawn(async move {
+                    if read_http_request(&mut stream).await.is_some() {
+                        dh.fetch_add(1, Ordering::Relaxed);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dispatcher = ClientCallbackDispatcher::start(8);
+
+        // 1. Sequential keep-alive reuse check: 4 sequential calls reuse 1 TCP socket
+        for i in 0..4 {
+            let status = post_json_http1_with_policy(
+                &format!("http://{healthy_addr}/ka/{i}"),
+                &HashMap::new(),
+                Bytes::from_static(b"{}"),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert_eq!(reqs.load(Ordering::Relaxed), 4);
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected HTTP/1.1 keep-alive connection reuse");
+
+        // 2. Flood dead tenant alongside healthy tenant -> circuit breaker opens and short-circuits dead tenant
+        for i in 0..10 {
+            dispatcher.enqueue(ClientCallbackJob {
+                target: WebhookTarget {
+                    url: format!("http://{dead_addr}/dead/{i}"),
+                    headers: HashMap::new(),
+                },
+                callback_type: "event",
+                message_id: format!("dead-{i}"),
+                msisdn: "+5511999990001".into(),
+                event_name: "SENT".into(),
+                ext_id: None,
+                error_code: None,
+                error_message: None,
+                data: None,
+                timestamp_ms: 1,
+            });
+        }
+        // Healthy tenant callback delivers quickly without HoL blocking
+        let t0 = Instant::now();
+        dispatcher.enqueue(ClientCallbackJob {
+            target: WebhookTarget {
+                url: format!("http://{healthy_addr}/healthy"),
+                headers: HashMap::new(),
+            },
+            callback_type: "event",
+            message_id: "healthy-1".into(),
+            msisdn: "+5511999990002".into(),
+            event_name: "DELIVERED".into(),
+            ext_id: None,
+            error_code: None,
+            error_message: None,
+            data: None,
+            timestamp_ms: 2,
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dispatcher.delivered.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("healthy tenant must deliver rapidly despite dead tenant");
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        // Wait for dead tenant jobs to settle -> circuit breaker must have short-circuited requests
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while dispatcher.failed.load(Ordering::Relaxed) < 10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            dispatcher.cb_short_circuited.load(Ordering::Relaxed) >= 1,
+            "expected circuit breaker to open and short-circuit dead tenant"
+        );
     }
 }

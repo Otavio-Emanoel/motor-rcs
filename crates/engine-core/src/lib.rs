@@ -528,6 +528,12 @@ motor_rcs_client_callbacks_delivered_total {}\n\
 motor_rcs_client_callbacks_failed_total {}\n\
 # TYPE motor_rcs_client_callbacks_dropped_total counter\n\
 motor_rcs_client_callbacks_dropped_total {}\n\
+# TYPE motor_rcs_client_callbacks_cb_short_circuited_total counter\n\
+motor_rcs_client_callbacks_cb_short_circuited_total {}\n\
+# TYPE motor_rcs_client_callbacks_ssrf_blocked_total counter\n\
+motor_rcs_client_callbacks_ssrf_blocked_total {}\n\
+# TYPE motor_rcs_client_callbacks_per_host_dropped_total counter\n\
+motor_rcs_client_callbacks_per_host_dropped_total {}\n\
 # TYPE motor_rcs_callback_queue_p99_ms gauge\n\
 motor_rcs_callback_queue_p99_ms {:.3}\n\
 # TYPE motor_rcs_worker_inflight_min gauge\n\
@@ -575,6 +581,9 @@ motor_rcs_rss_mb {:.2}\n",
         state.callback_dispatcher.delivered.load(Ordering::Relaxed),
         state.callback_dispatcher.failed.load(Ordering::Relaxed),
         state.callback_dispatcher.dropped.load(Ordering::Relaxed),
+        state.callback_dispatcher.cb_short_circuited.load(Ordering::Relaxed),
+        state.callback_dispatcher.ssrf_blocked.load(Ordering::Relaxed),
+        state.callback_dispatcher.per_host_dropped.load(Ordering::Relaxed),
         cbq.p99_ms,
         w_min,
         w_max,
@@ -963,7 +972,7 @@ async fn handle_http(
             let (w_min, w_max, w_total) = worker_inflight_stats(&state.workers);
             let (ready, draining, wal_done, smpp_ok, _) = is_ready(&state);
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"sms_failed":{},"sms_multipart_segments":{},"rbm_revokes_sent":{},"neg_cap_cache_hits":{},"late_rcs_discarded":{},"hmac_invalid":{},"oidc_auth_ok":{},"oidc_auth_failed":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"tenant_inflight_limited":{},"insufficient_credits":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"client_callbacks_dropped":{},"telemetry_flushed":{},"telemetry_dropped":{},"telemetry_flush_errors":{},"worker_inflight_min":{},"worker_inflight_max":{},"worker_inflight_total":{},"fallback_whatsapp":{},"fallback_email":{},"ready":{},"draining":{},"wal_replay_done":{},"smpp_connected":{},"rss_mb":{:.2}}}"#,
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"sms_failed":{},"sms_multipart_segments":{},"rbm_revokes_sent":{},"neg_cap_cache_hits":{},"late_rcs_discarded":{},"hmac_invalid":{},"oidc_auth_ok":{},"oidc_auth_failed":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"tenant_inflight_limited":{},"insufficient_credits":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"client_callbacks_dropped":{},"client_callbacks_cb_short_circuited":{},"client_callbacks_ssrf_blocked":{},"client_callbacks_per_host_dropped":{},"telemetry_flushed":{},"telemetry_dropped":{},"telemetry_flush_errors":{},"worker_inflight_min":{},"worker_inflight_max":{},"worker_inflight_total":{},"fallback_whatsapp":{},"fallback_email":{},"ready":{},"draining":{},"wal_replay_done":{},"smpp_connected":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
@@ -1012,6 +1021,9 @@ async fn handle_http(
                 state.callback_dispatcher.delivered.load(Ordering::Relaxed),
                 state.callback_dispatcher.failed.load(Ordering::Relaxed),
                 state.callback_dispatcher.dropped.load(Ordering::Relaxed),
+                state.callback_dispatcher.cb_short_circuited.load(Ordering::Relaxed),
+                state.callback_dispatcher.ssrf_blocked.load(Ordering::Relaxed),
+                state.callback_dispatcher.per_host_dropped.load(Ordering::Relaxed),
                 state.telemetry.flushed.load(Ordering::Relaxed),
                 state.telemetry.dropped.load(Ordering::Relaxed),
                 state.telemetry.flush_errors.load(Ordering::Relaxed),

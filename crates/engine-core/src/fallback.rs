@@ -7,11 +7,12 @@ use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
-use crate::callback_dispatcher::post_json_http1_with_policy;
+use crate::callback_dispatcher::{post_json_http1_with_policy, sanitize_url_for_log};
 
 const FALLBACK_QUEUE_CAPACITY: usize = 16_384;
+const FALLBACK_HTTP_CONCURRENCY: usize = 8;
 
 /// Supported fallback channels for undelivered RCS messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -244,32 +245,40 @@ async fn run_http_worker(
     weak: Weak<MultichannelFallbackDispatcher>,
     allow_private_ips: bool,
 ) {
-    let empty_headers = HashMap::new();
+    let sem = Arc::new(Semaphore::new(FALLBACK_HTTP_CONCURRENCY));
     while let Some(job) = rx.recv().await {
         if weak.strong_count() == 0 {
             break;
         }
-        match post_json_http1_with_policy(
-            &job.url,
-            &empty_headers,
-            job.payload,
-            None,
-            allow_private_ips,
-        )
-        .await
-        {
-            Ok(status) if status.is_success() => {}
-            Ok(status) => {
-                tracing::debug!(
-                    url = %job.url,
-                    status = status.as_u16(),
-                    "fallback endpoint returned non-success status"
-                );
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        tokio::spawn(async move {
+            let empty_headers = HashMap::new();
+            let safe_url = sanitize_url_for_log(&job.url);
+            match post_json_http1_with_policy(
+                &job.url,
+                &empty_headers,
+                job.payload,
+                None,
+                allow_private_ips,
+            )
+            .await
+            {
+                Ok(status) if status.is_success() => {}
+                Ok(status) => {
+                    tracing::debug!(
+                        url = %safe_url,
+                        status = status.as_u16(),
+                        "fallback endpoint returned non-success status"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(url = %safe_url, error = ?err, "fallback HTTP dispatch failed");
+                }
             }
-            Err(err) => {
-                tracing::debug!(url = %job.url, error = ?err, "fallback HTTP dispatch failed");
-            }
-        }
+            drop(permit);
+        });
     }
 }
 
