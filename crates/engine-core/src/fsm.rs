@@ -1,6 +1,8 @@
 //! Strict Finite State Machine (FSM) for message lifecycle, HMAC-SHA512 webhook
 //! verification, and RCS-to-SMS plain-text sanitization.
 
+use std::time::Instant;
+
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
 use timing_wheel::TimerHandle;
@@ -27,6 +29,7 @@ pub struct MessageEntry {
     pub payload: bytes::Bytes,
     pub timer: Option<TimerHandle>,
     pub wal_seg_idx: u64,
+    pub created_at: Instant,
 }
 
 /// Outcome of applying an RCS webhook event to the FSM.
@@ -44,6 +47,7 @@ impl MessageEntry {
             payload,
             timer: None,
             wal_seg_idx: 0,
+            created_at: Instant::now(),
         }
     }
 
@@ -91,15 +95,15 @@ impl MessageEntry {
     }
 
     /// Transitions `Queued | SentRcs -> FallbackSms` on timeout or RCS failure.
-    /// Returns `false` if already confirmed via RCS or already in fallback.
-    pub fn trigger_fallback(&mut self) -> bool {
+    /// Returns `Some(maybe_timer)` on valid transition (caller MUST cancel `maybe_timer`
+    /// in the timing wheel to avoid orphan timers), or `None` if already confirmed/in fallback.
+    pub fn trigger_fallback(&mut self) -> Option<Option<TimerHandle>> {
         match self.state {
             MessageState::Queued | MessageState::SentRcs => {
                 self.state = MessageState::FallbackSms;
-                self.timer = None;
-                true
+                Some(self.timer.take())
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -123,10 +127,10 @@ impl MessageEntry {
         }
     }
 
-    /// Transitions to `Failed`.
-    pub fn mark_failed(&mut self) {
+    /// Transitions to `Failed` and returns any active timer handle to cancel.
+    pub fn mark_failed(&mut self) -> Option<TimerHandle> {
         self.state = MessageState::Failed;
-        self.timer = None;
+        self.timer.take()
     }
 }
 
@@ -253,7 +257,7 @@ mod tests {
         let mut entry = MessageEntry::new("+5511999990001".into(), bytes::Bytes::from_static(b"{}"));
 
         assert!(entry.mark_sent_rcs(handle));
-        assert!(entry.trigger_fallback());
+        assert_eq!(entry.trigger_fallback(), Some(Some(handle)));
         assert_eq!(entry.state, MessageState::FallbackSms);
 
         // Late RCS DELIVERED webhook must be rejected
@@ -273,7 +277,7 @@ mod tests {
         assert_eq!(entry.state, MessageState::DeliveredRcs);
 
         // Timeout cannot trigger fallback once RCS is delivered
-        assert!(!entry.trigger_fallback());
+        assert!(entry.trigger_fallback().is_none());
     }
 
     #[test]

@@ -8,8 +8,8 @@ use crate::callback_dispatcher::WebhookTarget;
 /// Maximum number of recent outbound contexts retained per MSISDN hash.
 pub const MAX_HISTORY_PER_MSISDN: usize = 10;
 
-/// Maximum number of distinct MSISDN hashes tracked per worker thread.
-pub const MAX_TRACKED_NUMBERS: usize = 200_000;
+/// Maximum number of distinct MSISDN hashes tracked per worker thread by default.
+pub const MAX_TRACKED_NUMBERS: usize = 50_000;
 
 /// Metadata captured when an outbound message is dispatched to a subscriber.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +88,9 @@ impl ConversationRouter {
             }
         }
 
-        let mut history = VecDeque::with_capacity(self.max_per_msisdn.min(MAX_HISTORY_PER_MSISDN));
+        // Start with capacity 1 instead of eager max_per_msisdn to prevent multi-hundred-MB
+        // preallocation when tracking tens of thousands of single-touch recipients.
+        let mut history = VecDeque::with_capacity(1);
         history.push_back(ctx);
         self.entries.insert(msisdn_hash, history);
         self.order.push_back(msisdn_hash);

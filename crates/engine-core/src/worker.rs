@@ -2,7 +2,7 @@
 //! runtime, WAL shard, TimingWheel, FSM, DLQ, HTTP/2 RBM pool, and SMPP 3.4 client.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -27,9 +27,9 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::billing::{BillingTracker, BillingType};
 use crate::callback_dispatcher::{ClientCallbackDispatcher, ClientCallbackJob, WebhookTarget};
 use crate::capability_cache::NegativeCapabilityCache;
-use crate::conversation_router::{ConversationRouter, OutboundContext};
+use crate::conversation_router::{ConversationRouter, OutboundContext, MAX_HISTORY_PER_MSISDN};
 use crate::demo::DemoEventBus;
-use crate::dlq::DeadLetterQueue;
+use crate::dlq::{DeadLetterQueue, DlqItem};
 use crate::fallback::{self, FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
 use crate::fsm::{rcs_payload_to_sms_text, MessageEntry, MessageState, WebhookOutcome};
 use crate::idempotency::RotatingIdempotencyFilter;
@@ -360,6 +360,7 @@ pub fn spawn_workers(
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(run_worker_loop(
                     id,
+                    num_workers,
                     w_config,
                     w_high_ring,
                     w_low_ring,
@@ -387,7 +388,17 @@ pub fn spawn_workers(
 const CONV_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 const DELIVERED_BLOOM_ITEMS: usize = 250_000;
 const DELIVERED_BLOOM_ROTATE: Duration = Duration::from_secs(60);
-const MAX_TRACKED_META: usize = 200_000;
+const MAX_TRACKED_META_TOTAL: usize = 100_000;
+const MAX_CONVERSATIONS_TOTAL: usize = 250_000;
+const MAX_ROUTER_NUMBERS_TOTAL: usize = 50_000;
+const MSG_META_POST_DELIVERED_TTL_MS: u64 = 10 * 60 * 1000;
+const MAX_DRAIN_PER_ITER: usize = 256;
+const BATCH_POOL_MAX: usize = 8;
+
+struct TrackedMeta {
+    meta: Box<SendMessageMeta>,
+    delivered_at_ms: Option<u64>,
+}
 
 #[inline]
 fn now_epoch_ms() -> u64 {
@@ -399,15 +410,20 @@ fn now_epoch_ms() -> u64 {
 
 struct WorkerLocalState {
     fsm: HashMap<String, MessageEntry>,
-    /// Optional per-message metadata (only populated when `meta.is_some()`).
-    msg_meta: HashMap<String, Box<SendMessageMeta>>,
-    /// Compact 24h conversational window table (`xxh3_64(msisdn)` -> `expires_at_ms`).
+    /// Bounded per-message metadata (only populated when `meta.is_some()`), with FIFO + post-DELIVERED TTL eviction.
+    msg_meta: HashMap<String, TrackedMeta>,
+    msg_meta_order: VecDeque<String>,
+    max_tracked_meta: usize,
+    /// Bounded 24h conversational window table (`xxh3_64(msisdn)` -> `expires_at_ms`).
     /// Separated from dispatch FSM so open sessions never block fallback/eviction.
     conversations: HashMap<u64, u64>,
+    conversations_order: VecDeque<u64>,
+    max_conversations: usize,
     /// Thread-local conversation ownership table for multi-tenant inbound routing.
     conversation_router: ConversationRouter,
-    /// Optional reverse index (`xxh3_64(msisdn)` -> `msisdn`), populated only when `meta.is_some()`.
+    /// Bounded reverse index (`xxh3_64(msisdn)` -> `msisdn`), populated only when `meta.is_some()`.
     msisdn_by_hash: HashMap<u64, String>,
+    msisdn_order: VecDeque<u64>,
     recent_delivered_primary: BloomFilter,
     recent_delivered_secondary: BloomFilter,
     recent_delivered_rotated: Instant,
@@ -431,6 +447,143 @@ struct WorkerLocalState {
 }
 
 impl WorkerLocalState {
+    #[inline]
+    fn insert_msg_meta(&mut self, msg_id: String, meta: Box<SendMessageMeta>) {
+        if let Some(existing) = self.msg_meta.get_mut(&msg_id) {
+            existing.meta = meta;
+            existing.delivered_at_ms = None;
+            return;
+        }
+        while self.msg_meta.len() >= self.max_tracked_meta {
+            let Some(oldest) = self.msg_meta_order.pop_front() else {
+                break;
+            };
+            self.msg_meta.remove(&oldest);
+        }
+        self.msg_meta_order.push_back(msg_id.clone());
+        self.msg_meta.insert(
+            msg_id,
+            TrackedMeta {
+                meta,
+                delivered_at_ms: None,
+            },
+        );
+    }
+
+    #[inline]
+    fn get_msg_meta(&self, msg_id: &str) -> Option<&SendMessageMeta> {
+        self.msg_meta.get(msg_id).map(|t| t.meta.as_ref())
+    }
+
+    #[inline]
+    fn remove_msg_meta(&mut self, msg_id: &str) -> Option<Box<SendMessageMeta>> {
+        self.msg_meta.remove(msg_id).map(|t| t.meta)
+    }
+
+    #[inline]
+    fn mark_msg_meta_delivered(&mut self, msg_id: &str) {
+        if let Some(tracked) = self.msg_meta.get_mut(msg_id) {
+            tracked.delivered_at_ms = Some(self.now_ms);
+        }
+    }
+
+    fn prune_expired_msg_meta(&mut self) {
+        if self.msg_meta.is_empty() {
+            self.msg_meta_order.clear();
+            return;
+        }
+        let now = self.now_ms;
+        self.msg_meta.retain(|_, t| {
+            t.delivered_at_ms
+                .is_none_or(|ts| now.saturating_sub(ts) < MSG_META_POST_DELIVERED_TTL_MS)
+        });
+        if self.msg_meta_order.len() > self.msg_meta.len().saturating_mul(2).max(1024) {
+            let map = &self.msg_meta;
+            self.msg_meta_order.retain(|k| map.contains_key(k));
+        }
+    }
+
+    #[inline]
+    fn insert_msisdn_reverse(&mut self, hash: u64, msisdn: String) {
+        if self.msisdn_by_hash.contains_key(&hash) {
+            return;
+        }
+        while self.msisdn_by_hash.len() >= self.max_tracked_meta {
+            let Some(oldest) = self.msisdn_order.pop_front() else {
+                break;
+            };
+            self.msisdn_by_hash.remove(&oldest);
+        }
+        self.msisdn_order.push_back(hash);
+        self.msisdn_by_hash.insert(hash, msisdn);
+    }
+
+    #[inline]
+    fn push_dlq(
+        &mut self,
+        msg_id: String,
+        msisdn: String,
+        payload: Bytes,
+        attempt: u32,
+        archive_on_exhaust: bool,
+    ) -> bool {
+        let scheduled = self.dlq.push_with_options(
+            msg_id,
+            msisdn,
+            payload,
+            attempt,
+            None,
+            archive_on_exhaust,
+        );
+        if scheduled {
+            self.metrics.dlq_pending.fetch_add(1, Ordering::Relaxed);
+        }
+        scheduled
+    }
+
+    #[inline]
+    fn pop_dlq_ready(&mut self, out: &mut Vec<DlqItem>) {
+        let before = out.len();
+        self.dlq.pop_ready(out);
+        let popped = (out.len() - before) as u64;
+        if popped > 0 {
+            self.metrics
+                .dlq_pending
+                .fetch_sub(popped, Ordering::Relaxed);
+        }
+    }
+
+    fn fail_message(
+        &mut self,
+        msg_id: &str,
+        msisdn: &str,
+        error_code: Option<u16>,
+        error_message: Option<&str>,
+    ) {
+        if let Some(mut entry) = self.fsm.remove(msg_id) {
+            if let Some(h) = entry.mark_failed() {
+                self.wheel.cancel(h);
+            }
+        }
+        self.emit_event(msg_id, msisdn, "RCS", "FAILED");
+        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+        if let Some(meta) = self.remove_msg_meta(msg_id) {
+            if let Some(ref wh) = meta.webhook {
+                self.emit_client_callback(
+                    wh,
+                    "event",
+                    msg_id,
+                    msisdn,
+                    "failed",
+                    meta.ext_id.clone(),
+                    None,
+                    error_code,
+                    error_message.map(str::to_string),
+                );
+            }
+        }
+        self.mark_wal_completed(msg_id);
+    }
     #[inline]
     fn mark_wal_completed(&self, msg_id: &str) {
         if self.wal_replay {
@@ -510,6 +663,20 @@ impl WorkerLocalState {
                 .fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if self.conversations.len() >= self.max_conversations {
+            self.prune_expired_conversations();
+            while self.conversations.len() >= self.max_conversations {
+                let Some(oldest) = self.conversations_order.pop_front() else {
+                    break;
+                };
+                if self.conversations.remove(&oldest).is_some() {
+                    self.metrics
+                        .conversation_active
+                        .fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.conversations_order.push_back(msisdn_hash);
         self.conversations.insert(msisdn_hash, expires_at);
         self.metrics
             .conversation_sessions_opened
@@ -522,6 +689,7 @@ impl WorkerLocalState {
 
     fn prune_expired_conversations(&mut self) {
         if self.conversations.is_empty() {
+            self.conversations_order.clear();
             return;
         }
         let now = now_epoch_ms();
@@ -532,6 +700,10 @@ impl WorkerLocalState {
             self.metrics
                 .conversation_active
                 .fetch_sub(removed as u64, Ordering::Relaxed);
+        }
+        if self.conversations_order.len() > self.conversations.len().saturating_mul(2).max(1024) {
+            let map = &self.conversations;
+            self.conversations_order.retain(|k| map.contains_key(k));
         }
     }
     #[inline]
@@ -555,7 +727,7 @@ impl WorkerLocalState {
     }
 
     fn trigger_fallback(&mut self, msg_id: &str) {
-        let (msisdn, payload) = {
+        let (msisdn, payload, maybe_timer) = {
             let Some(entry) = self.fsm.get_mut(msg_id) else {
                 return;
             };
@@ -566,14 +738,17 @@ impl WorkerLocalState {
                 return;
             }
 
-            if !entry.trigger_fallback() {
+            let Some(timer) = entry.trigger_fallback() else {
                 return;
-            }
-            (entry.msisdn.clone(), entry.payload.clone())
+            };
+            (entry.msisdn.clone(), entry.payload.clone(), timer)
         };
+        if let Some(h) = maybe_timer {
+            self.wheel.cancel(h);
+        }
 
         let meta = if !self.msg_meta.is_empty() {
-            self.msg_meta.get(msg_id).cloned()
+            self.get_msg_meta(msg_id).cloned()
         } else {
             None
         };
@@ -822,6 +997,7 @@ impl WorkerLocalState {
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     worker_id: usize,
+    num_workers: usize,
     config: WorkerConfig,
     high_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     low_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
@@ -977,12 +1153,24 @@ async fn run_worker_loop(
         None
     };
 
+    let per_worker_meta_cap = (MAX_TRACKED_META_TOTAL / num_workers.max(1)).max(4_096);
+    let per_worker_conv_cap = (MAX_CONVERSATIONS_TOTAL / num_workers.max(1)).max(8_192);
+    let per_worker_router_cap = (MAX_ROUTER_NUMBERS_TOTAL / num_workers.max(1)).max(2_048);
+
     let local_state = Rc::new(RefCell::new(WorkerLocalState {
         fsm: HashMap::with_capacity(8192),
         msg_meta: HashMap::new(),
+        msg_meta_order: VecDeque::new(),
+        max_tracked_meta: per_worker_meta_cap,
         conversations: HashMap::with_capacity(8192),
-        conversation_router: ConversationRouter::new(),
+        conversations_order: VecDeque::new(),
+        max_conversations: per_worker_conv_cap,
+        conversation_router: ConversationRouter::with_limits(
+            per_worker_router_cap,
+            MAX_HISTORY_PER_MSISDN,
+        ),
         msisdn_by_hash: HashMap::new(),
+        msisdn_order: VecDeque::new(),
         recent_delivered_primary: BloomFilter::with_false_pos(0.001)
             .expected_items(DELIVERED_BLOOM_ITEMS),
         recent_delivered_secondary: BloomFilter::with_false_pos(0.001)
@@ -1075,13 +1263,9 @@ async fn run_worker_loop(
                             m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
                             let mut st = st_inner.borrow_mut();
                             st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
-                            if !st.dlq.push(msg_id.clone(), msisdn.clone(), payload, 0) {
-                                if let Some(e) = st.fsm.get_mut(&msg_id) {
-                                    e.mark_failed();
-                                }
-                                st.emit_event(&msg_id, &msisdn, "RCS", "FAILED");
-                                st.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                                st.mark_wal_completed(&msg_id);
+                            if !st.push_dlq(msg_id.clone(), msisdn.clone(), payload, 0, true) {
+                                st.fail_message(&msg_id, &msisdn, Some(502), Some("rbm_dispatch_failed"));
+                                inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
                             }
                         }
                     }
@@ -1133,22 +1317,144 @@ async fn run_worker_loop(
         }
     }
 
-    let mut send_batch: Vec<PendingSend> = Vec::with_capacity(4096);
+    let batch_pool: Rc<RefCell<Vec<Vec<PendingSend>>>> = Rc::new(RefCell::new(vec![
+        Vec::with_capacity(MAX_DRAIN_PER_ITER),
+        Vec::with_capacity(MAX_DRAIN_PER_ITER),
+    ]));
+    let mut send_batch: Vec<PendingSend> = Vec::with_capacity(MAX_DRAIN_PER_ITER);
     let mut expired_ids: Vec<String> = Vec::with_capacity(256);
-    let mut dlq_ready = Vec::with_capacity(64);
+    let mut dlq_ready: Vec<DlqItem> = Vec::with_capacity(64);
     let mut tick_interval = tokio::time::interval(Duration::from_millis(100));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_tick = Instant::now();
     let mut ticks: u64 = 0;
 
+    let run_maintenance = |elapsed: Duration,
+                               expired_ids: &mut Vec<String>,
+                               dlq_ready: &mut Vec<DlqItem>,
+                               ticks: &mut u64| {
+        let to_revoke: Vec<(String, String)> = {
+            let mut st = local_state.borrow_mut();
+            st.wheel.advance(elapsed, expired_ids);
+            st.pop_dlq_ready(dlq_ready);
+            expired_ids
+                .drain(..)
+                .filter_map(|id| {
+                    let msisdn = st.fsm.get(&id).map(|e| e.msisdn.clone())?;
+                    Some((id, msisdn))
+                })
+                .collect()
+        };
+
+        // Revoke timed-out RBM messages (DELETE .../agentMessages/{id}) before SMS fallback
+        // so the handset does not receive both RCS and SMS.
+        for (id, msisdn) in to_revoke {
+            let pool = Rc::clone(&rbm_pool);
+            let st_rev = Rc::clone(&local_state);
+            let inf_rev = Arc::clone(&inflight);
+            let m_rev = Arc::clone(&metrics);
+            tokio::task::spawn_local(async move {
+                if pool.revoke(&msisdn, &id).await.unwrap_or(false) {
+                    m_rev.rbm_revokes_sent.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut st = st_rev.borrow_mut();
+                st.trigger_fallback(&id);
+                inf_rev.store(st.fsm.len() as u64, Ordering::Relaxed);
+            });
+        }
+
+        // Retry DLQ items on RBM before falling back to SMS when retries are exhausted.
+        for item in dlq_ready.drain(..) {
+            let pool = Rc::clone(&rbm_pool);
+            let st_dlq = Rc::clone(&local_state);
+            let m_dlq = Arc::clone(&metrics);
+            let inf_dlq = Arc::clone(&inflight);
+            tokio::task::spawn_local(async move {
+                let still_pending = st_dlq.borrow().fsm.get(&item.msg_id).is_some_and(|e| {
+                    e.state == MessageState::Queued || e.state == MessageState::SentRcs
+                });
+                if !still_pending {
+                    return;
+                }
+                match pool
+                    .dispatch(&item.msg_id, &item.msisdn, item.payload.clone(), ttl_secs)
+                    .await
+                {
+                    Ok(RbmOutcome::Accepted) => {
+                        m_dlq.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
+                        let mut st = st_dlq.borrow_mut();
+                        let timeout = st.rcs_timeout;
+                        let is_queued = st
+                            .fsm
+                            .get(&item.msg_id)
+                            .is_some_and(|e| e.state == MessageState::Queued);
+                        if is_queued {
+                            let handle = st.wheel.schedule(timeout, item.msg_id.clone());
+                            if let Some(e) = st.fsm.get_mut(&item.msg_id) {
+                                e.mark_sent_rcs(handle);
+                            }
+                        }
+                    }
+                    Ok(RbmOutcome::NoRcs) => {
+                        let mut st = st_dlq.borrow_mut();
+                        let now = st.now_ms;
+                        st.capability_cache.mark_no_rcs(&item.msisdn, now);
+                        st.trigger_fallback(&item.msg_id);
+                        inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
+                        let mut st = st_dlq.borrow_mut();
+                        if !st.push_dlq(
+                            item.msg_id.clone(),
+                            item.msisdn.clone(),
+                            item.payload,
+                            item.attempt,
+                            false,
+                        ) {
+                            st.trigger_fallback(&item.msg_id);
+                            inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut st = local_state.borrow_mut();
+        inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+        st.now_ms = now_epoch_ms();
+        *ticks = ticks.wrapping_add(1);
+        if *ticks % 100 == 0 {
+            st.prune_expired_conversations();
+            st.prune_expired_msg_meta();
+        }
+        if st.wal_replay && *ticks % 600 == 0 {
+            let min_pending_seg = st.fsm.values().map(|e| e.wal_seg_idx).min();
+            let _ = st
+                .wal
+                .prune_sealed_segments(Duration::from_secs(600), min_pending_seg);
+        }
+    };
+
     loop {
+        // Always service 100ms wheel/DLQ/TTL ticks even under 100% continuous send saturation.
+        let tick_elapsed = last_tick.elapsed();
+        if tick_elapsed >= Duration::from_millis(100) {
+            last_tick = Instant::now();
+            run_maintenance(tick_elapsed, &mut expired_ids, &mut dlq_ready, &mut ticks);
+        }
+
         let mut fsm_dirty = false;
-        while send_batch.len() < 4096 {
+        let mut drained_cmds = 0usize;
+        while drained_cmds < MAX_DRAIN_PER_ITER && send_batch.len() < MAX_DRAIN_PER_ITER {
             let next_cmd = if let Some(cmd) = high_ring.try_pop() {
                 metrics.high_prio_processed.fetch_add(1, Ordering::Relaxed);
                 Some(cmd)
             } else {
                 low_ring.try_pop()
             };
+            if next_cmd.is_some() {
+                drained_cmds += 1;
+            }
             match next_cmd {
                 Some(WorkerCommand::SendMessage {
                     msg_id,
@@ -1276,7 +1582,7 @@ async fn run_worker_loop(
 
                     let mut dispatched_cb = false;
                     if !st.msg_meta.is_empty() {
-                        if let Some(meta) = st.msg_meta.get(&msg_id).cloned() {
+                        if let Some(meta) = st.get_msg_meta(&msg_id).cloned() {
                             if let Some(ref wh) = meta.webhook {
                                 st.emit_client_callback(
                                     wh,
@@ -1354,7 +1660,7 @@ async fn run_worker_loop(
                     {
                         st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
                         if !st.msg_meta.is_empty() {
-                            if let Some(meta) = st.msg_meta.remove(&msg_id) {
+                            if let Some(meta) = st.remove_msg_meta(&msg_id) {
                                 if let Some(ref wh) = meta.webhook {
                                     st.emit_client_callback(
                                         wh,
@@ -1394,7 +1700,7 @@ async fn run_worker_loop(
                             if is_delivered {
                                 st.metrics.delivered_rcs.fetch_add(1, Ordering::Relaxed);
                                 let billing_type = if has_meta {
-                                    if let Some(meta) = st.msg_meta.get(&msg_id).cloned() {
+                                    if let Some(meta) = st.get_msg_meta(&msg_id).cloned() {
                                         if let Some(ref wh) = meta.webhook {
                                             st.emit_client_callback(
                                                 wh,
@@ -1407,9 +1713,9 @@ async fn run_worker_loop(
                                                 None,
                                                 None,
                                             );
-                                        }
-                                        if meta.webhook.is_none() && !msg_id.starts_with("demo-") {
-                                            st.msg_meta.remove(&msg_id);
+                                            st.mark_msg_meta_delivered(&msg_id);
+                                        } else if !msg_id.starts_with("demo-") {
+                                            st.remove_msg_meta(&msg_id);
                                         }
                                         meta.billing_type
                                     } else {
@@ -1434,7 +1740,7 @@ async fn run_worker_loop(
                             } else {
                                 st.metrics.read_rcs.fetch_add(1, Ordering::Relaxed);
                                 if has_meta {
-                                    if let Some(meta) = st.msg_meta.remove(&msg_id) {
+                                    if let Some(meta) = st.remove_msg_meta(&msg_id) {
                                         if let Some(ref wh) = meta.webhook {
                                             st.emit_client_callback(
                                                 wh,
@@ -1475,135 +1781,63 @@ async fn run_worker_loop(
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
+            if drained_cmds >= MAX_DRAIN_PER_ITER {
+                tokio::task::yield_now().await;
+                continue;
+            }
             tokio::select! {
                 _ = notify.notified() => {}
                 _ = tick_interval.tick() => {
-                    let mut st = local_state.borrow_mut();
-                    st.wheel.advance(Duration::from_millis(100), &mut expired_ids);
-                    let to_revoke: Vec<(String, String)> = expired_ids
-                        .drain(..)
-                        .filter_map(|id| {
-                            let msisdn = st.fsm.get(&id).map(|e| e.msisdn.clone())?;
-                            Some((id, msisdn))
-                        })
-                        .collect();
-                    st.dlq.pop_ready(&mut dlq_ready);
-                    let dlq_items: Vec<_> = dlq_ready.drain(..).collect();
-                    drop(st);
-
-                    // Revoke timed-out RBM messages (DELETE .../agentMessages/{id}) before SMS fallback
-                    // so the handset does not receive both RCS and SMS.
-                    for (id, msisdn) in to_revoke {
-                        let pool = Rc::clone(&rbm_pool);
-                        let st_rev = Rc::clone(&local_state);
-                        let inf_rev = Arc::clone(&inflight);
-                        let m_rev = Arc::clone(&metrics);
-                        tokio::task::spawn_local(async move {
-                            if pool.revoke(&msisdn, &id).await.unwrap_or(false) {
-                                m_rev.rbm_revokes_sent.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let mut st = st_rev.borrow_mut();
-                            st.trigger_fallback(&id);
-                            inf_rev.store(st.fsm.len() as u64, Ordering::Relaxed);
-                        });
-                    }
-
-                    // Retry DLQ items on RBM before falling back to SMS when retries are exhausted.
-                    for item in dlq_items {
-                        let pool = Rc::clone(&rbm_pool);
-                        let st_dlq = Rc::clone(&local_state);
-                        let m_dlq = Arc::clone(&metrics);
-                        let inf_dlq = Arc::clone(&inflight);
-                        tokio::task::spawn_local(async move {
-                            let still_pending = st_dlq
-                                .borrow()
-                                .fsm
-                                .get(&item.msg_id)
-                                .is_some_and(|e| {
-                                    e.state == MessageState::Queued
-                                        || e.state == MessageState::SentRcs
-                                });
-                            if !still_pending {
-                                return;
-                            }
-                            match pool
-                                .dispatch(&item.msg_id, &item.msisdn, item.payload.clone(), ttl_secs)
-                                .await
-                            {
-                                Ok(RbmOutcome::Accepted) => {
-                                    m_dlq.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
-                                    let mut st = st_dlq.borrow_mut();
-                                    let timeout = st.rcs_timeout;
-                                    let is_queued = st
-                                        .fsm
-                                        .get(&item.msg_id)
-                                        .is_some_and(|e| e.state == MessageState::Queued);
-                                    if is_queued {
-                                        let handle = st.wheel.schedule(timeout, item.msg_id.clone());
-                                        if let Some(e) = st.fsm.get_mut(&item.msg_id) {
-                                            e.mark_sent_rcs(handle);
-                                        }
-                                    }
-                                }
-                                Ok(RbmOutcome::NoRcs) => {
-                                    let mut st = st_dlq.borrow_mut();
-                                    let now = st.now_ms;
-                                    st.capability_cache.mark_no_rcs(&item.msisdn, now);
-                                    st.trigger_fallback(&item.msg_id);
-                                    inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
-                                }
-                                Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
-                                    let mut st = st_dlq.borrow_mut();
-                                    if !st.dlq.push(
-                                        item.msg_id.clone(),
-                                        item.msisdn.clone(),
-                                        item.payload,
-                                        item.attempt,
-                                    ) {
-                                        st.trigger_fallback(&item.msg_id);
-                                        inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    {
-                        let mut st = local_state.borrow_mut();
-                        inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
-                        st.now_ms = now_epoch_ms();
-                        ticks = ticks.wrapping_add(1);
-                        if ticks % 100 == 0 {
-                            st.prune_expired_conversations();
-                        }
-                        if st.wal_replay && ticks % 600 == 0 {
-                            let min_pending_seg = st.fsm.values().map(|e| e.wal_seg_idx).min();
-                            let _ = st
-                                .wal
-                                .prune_sealed_segments(Duration::from_secs(600), min_pending_seg);
-                        }
-                    }
+                    let elapsed = last_tick.elapsed();
+                    last_tick = Instant::now();
+                    run_maintenance(elapsed, &mut expired_ids, &mut dlq_ready, &mut ticks);
                 }
             }
             continue;
         }
 
-        let mut max_seq = 0u64;
-        let mut wal_ok = true;
+        // Pack the entire drained batch into a single non-blocking WAL transfer.
+        let mut wal_records = Vec::with_capacity(send_batch.len());
         for item in &send_batch {
             let wal_bytes = if wal_replay {
                 encode_pending_with_idem(&item.msg_id, &item.msisdn, item.idem_hash, &item.payload)
             } else {
                 item.payload.clone()
             };
-            match wal.enqueue_bytes(wal_bytes) {
+            wal_records.push(wal_bytes);
+        }
+
+        let mut max_seq = 0u64;
+        let mut wal_ok = false;
+        let mut pending_records = Some(wal_records);
+        for attempt in 0..8 {
+            let recs = pending_records.take().unwrap();
+            match wal.try_enqueue_batch(recs) {
                 Ok(seq) => {
-                    if seq > max_seq {
-                        max_seq = seq;
+                    max_seq = seq;
+                    wal_ok = true;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 7 => {
+                    // Yield so LocalSet tasks + WAL writer drain without blocking the OS thread.
+                    tokio::task::yield_now().await;
+                    let mut rebuild = Vec::with_capacity(send_batch.len());
+                    for item in &send_batch {
+                        rebuild.push(if wal_replay {
+                            encode_pending_with_idem(
+                                &item.msg_id,
+                                &item.msisdn,
+                                item.idem_hash,
+                                &item.payload,
+                            )
+                        } else {
+                            item.payload.clone()
+                        });
                     }
+                    pending_records = Some(rebuild);
                 }
                 Err(err) => {
-                    tracing::error!(worker = worker_id, error = %err, "WAL enqueue failed");
-                    wal_ok = false;
+                    tracing::error!(worker = worker_id, error = %err, "WAL batch enqueue failed");
                     break;
                 }
             }
@@ -1615,7 +1849,12 @@ async fn run_worker_loop(
             let m = Arc::clone(&metrics);
             let inf = Arc::clone(&inflight);
             let st_rc = Rc::clone(&local_state);
-            let committed_batch = std::mem::replace(&mut send_batch, Vec::with_capacity(4096));
+            let pool_ref = Rc::clone(&batch_pool);
+            let next_buf = batch_pool
+                .borrow_mut()
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(MAX_DRAIN_PER_ITER));
+            let mut committed_batch = std::mem::replace(&mut send_batch, next_buf);
 
             tokio::task::spawn_local(async move {
                 let commit_ok = match wal.wait_committed(max_seq).await {
@@ -1634,7 +1873,7 @@ async fn run_worker_loop(
                     idem_hash: _,
                     wal_ack,
                     batch_ack,
-                } in committed_batch
+                } in committed_batch.drain(..)
                 {
                     if commit_ok {
                         m.accepted.fetch_add(1, Ordering::Relaxed);
@@ -1654,6 +1893,7 @@ async fn run_worker_loop(
                             st.fsm.insert(msg_id.clone(), entry);
                             if let Some(meta_box) = meta {
                                 let h = xxh3_64(msisdn.as_bytes());
+                                let sent_at_ms = st.now_ms;
                                 st.conversation_router.record_outbound(
                                     h,
                                     OutboundContext {
@@ -1663,19 +1903,11 @@ async fn run_worker_loop(
                                         campaign_id: meta_box.campaign_id.clone(),
                                         ext_id: meta_box.ext_id.clone(),
                                         webhook: meta_box.webhook.clone(),
-                                        sent_at_ms: now_epoch_ms(),
+                                        sent_at_ms,
                                     },
                                 );
-                                if st.msisdn_by_hash.len() < MAX_TRACKED_META
-                                    || st.msisdn_by_hash.contains_key(&h)
-                                {
-                                    st.msisdn_by_hash.insert(h, msisdn.clone());
-                                }
-                                if st.msg_meta.len() < MAX_TRACKED_META
-                                    || st.msg_meta.contains_key(&msg_id)
-                                {
-                                    st.msg_meta.insert(msg_id.clone(), meta_box);
-                                }
+                                st.insert_msisdn_reverse(h, msisdn.clone());
+                                st.insert_msg_meta(msg_id.clone(), meta_box);
                             }
                             let now = st.now_ms;
                             let hit = st.capability_cache.is_known_no_rcs(&msisdn, now);
@@ -1732,30 +1964,20 @@ async fn run_worker_loop(
                                     m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
                                     let mut st = st_inner.borrow_mut();
                                     st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
-                                    if !st.dlq.push(msg_id.clone(), msisdn.clone(), payload, 0) {
-                                        if let Some(e) = st.fsm.get_mut(&msg_id) {
-                                            e.mark_failed();
-                                        }
-                                        st.emit_event(&msg_id, &msisdn, "RCS", "FAILED");
-                                        st.metrics.failed.fetch_add(1, Ordering::Relaxed);
-                                        if !st.msg_meta.is_empty() {
-                                            if let Some(meta) = st.msg_meta.remove(&msg_id) {
-                                                if let Some(ref wh) = meta.webhook {
-                                                    st.emit_client_callback(
-                                                        wh,
-                                                        "event",
-                                                        &msg_id,
-                                                        &msisdn,
-                                                        "failed",
-                                                        meta.ext_id.clone(),
-                                                        None,
-                                                        Some(502),
-                                                        Some("rbm_dispatch_failed".to_string()),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        st.mark_wal_completed(&msg_id);
+                                    if !st.push_dlq(
+                                        msg_id.clone(),
+                                        msisdn.clone(),
+                                        payload,
+                                        0,
+                                        true,
+                                    ) {
+                                        st.fail_message(
+                                            &msg_id,
+                                            &msisdn,
+                                            Some(502),
+                                            Some("rbm_dispatch_failed"),
+                                        );
+                                        inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -1770,7 +1992,16 @@ async fn run_worker_loop(
                         }
                     }
                 }
+
+                // Recycle the drained batch buffer to avoid repeated glibc mmap/munmap churn.
+                let mut pool_guard = pool_ref.borrow_mut();
+                if pool_guard.len() < BATCH_POOL_MAX && committed_batch.capacity() <= 4096 {
+                    pool_guard.push(committed_batch);
+                }
             });
+
+            // Yield so spawn_local WAL waiters, HTTP/2 drivers, and SMPP futures are never starved.
+            tokio::task::yield_now().await;
         } else {
             for item in send_batch.drain(..) {
                 metrics.wal_errors.fetch_add(1, Ordering::Relaxed);
@@ -1781,6 +2012,10 @@ async fn run_worker_loop(
                     ba.complete(false);
                 }
             }
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
         }
     }
 }
