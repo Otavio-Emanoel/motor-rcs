@@ -63,6 +63,7 @@ pub struct SendMessageMeta {
     pub fallback_policy: Option<FallbackPolicy>,
     pub billing_type: BillingType,
     pub agent_enabled_fallback: bool,
+    pub sms_sender_id: Option<String>,
     pub is_plain_text: bool,
     pub text_len: usize,
     pub transliterate_sms: bool,
@@ -316,7 +317,8 @@ pub struct WorkerConfig {
     pub idempotency: Option<Arc<RotatingIdempotencyFilter>>,
     pub server_ready: Option<watch::Receiver<bool>>,
     pub wal_replay_remaining: Option<Arc<AtomicU64>>,
-    pub smpp_connected: Option<Arc<AtomicBool>>,
+    /// Per-worker SMPP readiness bitmask: worker `id` sets bit `1u64 << id` when bound.
+    pub smpp_connected_mask: Option<Arc<AtomicU64>>,
     pub tenant_inflight: Option<Arc<dashmap::DashMap<String, Arc<AtomicU64>>>>,
 }
 
@@ -400,12 +402,36 @@ const MAX_TRACKED_META_TOTAL: usize = 100_000;
 const MAX_CONVERSATIONS_TOTAL: usize = 250_000;
 const MAX_ROUTER_NUMBERS_TOTAL: usize = 50_000;
 const MSG_META_POST_DELIVERED_TTL_MS: u64 = 10 * 60 * 1000;
+const SMS_DLR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const SMS_MAX_RETRIES: u32 = 3;
 const MAX_DRAIN_PER_ITER: usize = 256;
 const BATCH_POOL_MAX: usize = 8;
 
 struct TrackedMeta {
     meta: Box<SendMessageMeta>,
     delivered_at_ms: Option<u64>,
+}
+
+#[allow(dead_code)]
+struct SmsDlrContext {
+    msg_id: String,
+    msisdn: String,
+    campaign_id: String,
+    client_id: String,
+    ext_id: Option<String>,
+    webhook: Option<WebhookTarget>,
+    sent_at: Instant,
+}
+
+struct SmppFallbackJob {
+    smpp: Arc<SmppClient>,
+    msg_id: String,
+    msisdn: String,
+    sender_id: String,
+    sms_text: String,
+    segments: Vec<crate::sms_encoding::SmsSegment>,
+    meta: Option<SendMessageMeta>,
+    msisdn_hash: u64,
 }
 
 #[inline]
@@ -432,6 +458,9 @@ struct WorkerLocalState {
     /// Bounded reverse index (`xxh3_64(msisdn)` -> `msisdn`), populated only when `meta.is_some()`.
     msisdn_by_hash: HashMap<u64, String>,
     msisdn_order: VecDeque<u64>,
+    /// Bounded correlation map (`smsc_msg_id` -> `SmsDlrContext`) for SMPP Delivery Receipts.
+    sms_dlr_map: HashMap<String, SmsDlrContext>,
+    sms_dlr_order: VecDeque<String>,
     recent_delivered_primary: BloomFilter,
     recent_delivered_secondary: BloomFilter,
     recent_delivered_rotated: Instant,
@@ -524,6 +553,34 @@ impl WorkerLocalState {
         }
         self.msisdn_order.push_back(hash);
         self.msisdn_by_hash.insert(hash, msisdn);
+    }
+
+    #[inline]
+    fn insert_sms_dlr_context(&mut self, smsc_msg_id: String, ctx: SmsDlrContext) {
+        if smsc_msg_id.is_empty() {
+            return;
+        }
+        while self.sms_dlr_map.len() >= self.max_tracked_meta {
+            let Some(oldest) = self.sms_dlr_order.pop_front() else {
+                break;
+            };
+            self.sms_dlr_map.remove(&oldest);
+        }
+        self.sms_dlr_order.push_back(smsc_msg_id.clone());
+        self.sms_dlr_map.insert(smsc_msg_id, ctx);
+    }
+
+    fn prune_expired_sms_dlrs(&mut self) {
+        if self.sms_dlr_map.is_empty() {
+            self.sms_dlr_order.clear();
+            return;
+        }
+        self.sms_dlr_map
+            .retain(|_, ctx| ctx.sent_at.elapsed() < SMS_DLR_TTL);
+        if self.sms_dlr_order.len() > self.sms_dlr_map.len().saturating_mul(2).max(1024) {
+            let map = &self.sms_dlr_map;
+            self.sms_dlr_order.retain(|k| map.contains_key(k));
+        }
     }
 
     #[inline]
@@ -735,20 +792,21 @@ impl WorkerLocalState {
         }
     }
 
-    fn trigger_fallback(&mut self, msg_id: &str) {
+    #[must_use]
+    fn trigger_fallback(&mut self, msg_id: &str) -> Option<SmppFallbackJob> {
         let (msisdn, payload, maybe_timer) = {
             let Some(entry) = self.fsm.get_mut(msg_id) else {
-                return;
+                return None;
             };
 
             // Invariant check: never fallback if RCS already confirmed
             if matches!(entry.state, MessageState::DeliveredRcs | MessageState::ReadRcs) {
                 self.metrics.duplicate_deliveries.fetch_add(1, Ordering::Relaxed);
-                return;
+                return None;
             }
 
             let Some(timer) = entry.trigger_fallback() else {
-                return;
+                return None;
             };
             (entry.msisdn.clone(), entry.payload.clone(), timer)
         };
@@ -801,7 +859,7 @@ impl WorkerLocalState {
                     self.msg_meta.remove(msg_id);
                     self.mark_wal_completed(msg_id);
                 }
-                return;
+                return None;
             }
             FallbackChannel::Whatsapp => {
                 let body = meta
@@ -831,7 +889,7 @@ impl WorkerLocalState {
                     self.msg_meta.remove(msg_id);
                     self.mark_wal_completed(msg_id);
                 }
-                return;
+                return None;
             }
             FallbackChannel::Email => {
                 let body = meta
@@ -861,7 +919,7 @@ impl WorkerLocalState {
                     self.msg_meta.remove(msg_id);
                     self.mark_wal_completed(msg_id);
                 }
-                return;
+                return None;
             }
             FallbackChannel::Sms => {}
         }
@@ -873,9 +931,7 @@ impl WorkerLocalState {
             .and_then(|m| m.fallback_policy.as_ref())
             .and_then(|p| p.fallback_body.clone())
             .unwrap_or_else(|| rcs_payload_to_sms_text(&payload));
-        let metrics = Arc::clone(&self.metrics);
-        let telemetry = Arc::clone(&self.telemetry);
-        let need_tel = telemetry.is_enabled();
+        let need_tel = self.telemetry.is_enabled();
         let need_demo = self.demo_bus.has_subscribers();
         let msisdn_hash = if need_tel {
             xxh3_64(msisdn.as_bytes())
@@ -883,7 +939,7 @@ impl WorkerLocalState {
             0
         };
         if need_tel {
-            telemetry.emit(TelemetryEvent {
+            self.telemetry.emit(TelemetryEvent {
                 message_id: msg_id_owned.clone(),
                 campaign_id: "camp-default",
                 client_id: "default",
@@ -917,90 +973,199 @@ impl WorkerLocalState {
 
         if let Some(smpp) = self.smpp.as_ref().map(Arc::clone) {
             let transliterate = meta.as_ref().map(|m| m.transliterate_sms).unwrap_or(true);
+            let sender_id = meta
+                .as_ref()
+                .and_then(|m| m.sms_sender_id.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "MotorRCS".to_string());
             let ref_num = self.sms_ref_counter;
             self.sms_ref_counter = self.sms_ref_counter.wrapping_add(1);
             let segments = encode_sms_segments(&sms_text, transliterate, ref_num);
             if segments.len() > 1 {
-                metrics
+                self.metrics
                     .sms_multipart_segments
                     .fetch_add(segments.len() as u64, Ordering::Relaxed);
             }
-            if let Some(entry) = self.fsm.get_mut(msg_id) {
-                if entry.mark_sent_sms() {
-                    let msisdn_send = msisdn.clone();
-                    let msg_id_send = msg_id_owned.clone();
-                    let sms_text_ev = sms_text.clone();
-                    let tel_ev = Arc::clone(&telemetry);
-                    let bus_ev = self.demo_bus.clone();
-                    let m_send = Arc::clone(&metrics);
-                    tokio::task::spawn_local(async move {
-                        let mut all_ok = true;
-                        for seg in segments {
-                            let body = seg.full_body();
-                            let sar = (seg.total_parts > 1)
-                                .then_some((seg.ref_num as u16, seg.total_parts, seg.part_num));
-                            match smpp
-                                .submit_sm_advanced(
-                                    "MotorRCS",
-                                    &msisdn_send,
-                                    seg.esm_class(),
-                                    seg.data_coding,
-                                    &body,
-                                    sar,
-                                )
-                                .await
-                            {
-                                Ok(_resp) => {}
-                                Err(err) => {
-                                    all_ok = false;
-                                    m_send.sms_failed.fetch_add(1, Ordering::Relaxed);
-                                    tracing::debug!(msg_id = %msg_id_send, error = %err, "SMPP fallback submit_sm_advanced failed");
-                                    break;
-                                }
-                            }
-                        }
-                        if all_ok {
-                            m_send.sent_sms.fetch_add(1, Ordering::Relaxed);
-                            if need_tel {
-                                tel_ev.emit(TelemetryEvent {
-                                    message_id: msg_id_send.clone(),
-                                    campaign_id: "camp-default",
-                                    client_id: "default",
-                                    msisdn_hash,
-                                    channel: "SMS",
-                                    status: "SENT_SMS",
-                                    latency_us: 250,
-                                    timestamp_ms: TelemetryEvent::now_ms(),
-                                });
-                            }
-                            if need_demo {
-                                bus_ev.emit_if_demo(
-                                    &msg_id_send,
-                                    &msisdn_send,
-                                    "SMS",
-                                    "SENT_SMS",
-                                    Some(&sms_text_ev),
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-        } else {
-            // No SMPP server configured: still mark SentSms for FSM completeness
-            if let Some(entry) = self.fsm.get_mut(msg_id) {
-                let _ = entry.mark_sent_sms();
-            }
-            metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
-            self.demo_bus
-                .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
+            // Keep message in FSM (`FallbackSms`) & WAL pending until SMPP confirms ESME_ROK!
+            return Some(SmppFallbackJob {
+                smpp,
+                msg_id: msg_id_owned,
+                msisdn,
+                sender_id,
+                sms_text,
+                segments,
+                meta,
+                msisdn_hash,
+            });
         }
+
+        // No SMPP server configured: still mark SentSms for FSM completeness
+        if let Some(entry) = self.fsm.get_mut(msg_id) {
+            let _ = entry.mark_sent_sms();
+        }
+        self.metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
+        self.demo_bus
+            .emit_if_demo(&msg_id_owned, &msisdn, "SMS", "SENT_SMS", Some(&sms_text));
         if !msg_id.starts_with("demo-") {
             self.fsm.remove(msg_id);
             self.msg_meta.remove(msg_id);
             self.mark_wal_completed(msg_id);
         }
+        None
     }
+}
+
+/// Dispatches an SMS fallback job over SMPP 3.4 using UDH-only multipart segments,
+/// retrying transient SMPP/transport errors with exponential backoff, and only finalizing
+/// FSM/WAL completion (`D\0`) after every segment receives `ESME_ROK`.
+fn spawn_smpp_fallback(
+    st_rc: &Rc<RefCell<WorkerLocalState>>,
+    inflight: &Arc<AtomicU64>,
+    job: SmppFallbackJob,
+) {
+    let st_task = Rc::clone(st_rc);
+    let inf_task = Arc::clone(inflight);
+    tokio::task::spawn_local(async move {
+        let mut smsc_ids: Vec<String> = Vec::with_capacity(job.segments.len());
+        let mut err_status: Option<(u16, &'static str)> = None;
+
+        'segments: for seg in &job.segments {
+            let body = seg.full_body();
+            let mut attempt = 0u32;
+            loop {
+                // SMPP 3.4: UDH-only (sar = None) to avoid conflicting UDHI + SAR TLV rejection.
+                match job
+                    .smpp
+                    .submit_sm_advanced(
+                        &job.sender_id,
+                        &job.msisdn,
+                        seg.esm_class(),
+                        seg.data_coding,
+                        &body,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(resp) if resp.status == smpp_client::pdu::ESME_ROK => {
+                        if !resp.message_id.is_empty() {
+                            smsc_ids.push(resp.message_id);
+                        }
+                        break;
+                    }
+                    Ok(resp)
+                        if smpp_client::pdu::is_retryable_status(resp.status)
+                            && attempt < SMS_MAX_RETRIES =>
+                    {
+                        attempt += 1;
+                        let backoff = Duration::from_millis(100u64 << (attempt - 1));
+                        tracing::debug!(
+                            msg_id = %job.msg_id,
+                            status = resp.status,
+                            attempt,
+                            "retryable SMPP submit_sm_resp; backing off"
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                    Ok(resp) => {
+                        let code = resp.status.min(u16::MAX as u32) as u16;
+                        tracing::warn!(
+                            msg_id = %job.msg_id,
+                            status = resp.status,
+                            "SMPP submit_sm rejected"
+                        );
+                        err_status = Some((code, "smpp_submit_rejected"));
+                        break 'segments;
+                    }
+                    Err(err) if attempt < SMS_MAX_RETRIES => {
+                        attempt += 1;
+                        let backoff = Duration::from_millis(100u64 << (attempt - 1));
+                        tracing::debug!(
+                            msg_id = %job.msg_id,
+                            error = %err,
+                            attempt,
+                            "SMPP submit_sm transport error; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            msg_id = %job.msg_id,
+                            error = %err,
+                            "SMPP submit_sm failed after retries"
+                        );
+                        err_status = Some((503, "smpp_transport_failed"));
+                        break 'segments;
+                    }
+                }
+            }
+        }
+
+        let mut st = st_task.borrow_mut();
+        if let Some((code, reason)) = err_status {
+            st.metrics.sms_failed.fetch_add(1, Ordering::Relaxed);
+            st.fail_message(&job.msg_id, &job.msisdn, Some(code), Some(reason));
+            inf_task.store(st.fsm.len() as u64, Ordering::Relaxed);
+            return;
+        }
+
+        if let Some(entry) = st.fsm.get_mut(&job.msg_id) {
+            let _ = entry.mark_sent_sms();
+        }
+        st.metrics.sent_sms.fetch_add(1, Ordering::Relaxed);
+
+        let now = Instant::now();
+        for smsc_id in smsc_ids {
+            st.insert_sms_dlr_context(
+                smsc_id,
+                SmsDlrContext {
+                    msg_id: job.msg_id.clone(),
+                    msisdn: job.msisdn.clone(),
+                    campaign_id: job
+                        .meta
+                        .as_ref()
+                        .map(|m| m.campaign_id.clone())
+                        .unwrap_or_else(|| "camp-default".to_string()),
+                    client_id: job
+                        .meta
+                        .as_ref()
+                        .map(|m| m.account_id.clone())
+                        .unwrap_or_else(|| "default".to_string()),
+                    ext_id: job.meta.as_ref().and_then(|m| m.ext_id.clone()),
+                    webhook: job.meta.as_ref().and_then(|m| m.webhook.clone()),
+                    sent_at: now,
+                },
+            );
+        }
+
+        if st.telemetry.is_enabled() {
+            st.telemetry.emit(TelemetryEvent {
+                message_id: job.msg_id.clone(),
+                campaign_id: "camp-default",
+                client_id: "default",
+                msisdn_hash: job.msisdn_hash,
+                channel: "SMS",
+                status: "SENT_SMS",
+                latency_us: 250,
+                timestamp_ms: TelemetryEvent::now_ms(),
+            });
+        }
+        if st.demo_bus.has_subscribers() {
+            st.demo_bus.emit_if_demo(
+                &job.msg_id,
+                &job.msisdn,
+                "SMS",
+                "SENT_SMS",
+                Some(&job.sms_text),
+            );
+        }
+
+        if !job.msg_id.starts_with("demo-") {
+            st.fsm.remove(&job.msg_id);
+            st.msg_meta.remove(&job.msg_id);
+            st.mark_wal_completed(&job.msg_id);
+        }
+        inf_task.store(st.fsm.len() as u64, Ordering::Relaxed);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1106,68 +1271,39 @@ async fn run_worker_loop(
         .unwrap_or_else(|| Arc::new(NegativeCapabilityCache::default()));
     let wal_replay = config.wal_replay;
 
-    let smpp = if let Some(smpp_addr) = config.smpp_addr {
-        match SmppClient::connect(smpp_addr, &format!("motor-{worker_id}"), "secret", 256).await {
-            Ok((client, mut dlr_rx)) => {
-                let client = Arc::new(client);
-                if let Some(ref flag) = config.smpp_connected {
-                    flag.store(true, Ordering::Release);
-                    let flag_mon = Arc::clone(flag);
-                    let cli_mon = Arc::clone(&client);
-                    let sd_mon = Arc::clone(&shutdown);
-                    tokio::task::spawn_local(async move {
-                        let mut iv = tokio::time::interval(Duration::from_millis(250));
-                        loop {
-                            iv.tick().await;
-                            if sd_mon.load(Ordering::Acquire) {
-                                break;
-                            }
-                            flag_mon.store(cli_mon.is_connected(), Ordering::Release);
-                        }
-                    });
-                }
-                let m = Arc::clone(&metrics);
-                let tel = Arc::clone(&telemetry);
-                let bus = demo_bus.clone();
-                tokio::task::spawn_local(async move {
-                    while let Some(dlr) = dlr_rx.recv().await {
-                        m.delivered_sms.fetch_add(1, Ordering::Relaxed);
-                        if tel.is_enabled() {
-                            tel.emit(TelemetryEvent {
-                                message_id: dlr.source.clone(),
-                                campaign_id: "camp-default",
-                                client_id: "default",
-                                msisdn_hash: xxh3_64(dlr.destination.as_bytes()),
-                                channel: "SMS",
-                                status: "DELIVERED_SMS",
-                                latency_us: 1000,
-                                timestamp_ms: TelemetryEvent::now_ms(),
-                            });
-                        }
-                        if bus.has_subscribers() {
-                            // In smpp-mock, deliver_sm swaps source/destination so dlr.source is the phone MSISDN
-                            bus.emit_if_demo(
-                                "demo-dlr",
-                                &dlr.source,
-                                "SMS",
-                                "DELIVERED_SMS",
-                                Some(&dlr.text),
-                            );
-                        }
+    let (smpp, smpp_dlr_rx) = if let Some(smpp_addr) = config.smpp_addr {
+        let (client, dlr_rx) =
+            SmppClient::start_lazy(smpp_addr, &format!("motor-{worker_id}"), "secret", 256).await;
+        let client = Arc::new(client);
+        if let Some(ref mask) = config.smpp_connected_mask {
+            let bit = 1u64 << (worker_id.min(63));
+            if client.is_connected() {
+                mask.fetch_or(bit, Ordering::Release);
+            } else {
+                mask.fetch_and(!bit, Ordering::Release);
+            }
+            let mask_mon = Arc::clone(mask);
+            let cli_mon = Arc::clone(&client);
+            let sd_mon = Arc::clone(&shutdown);
+            tokio::task::spawn_local(async move {
+                let mut iv = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    iv.tick().await;
+                    if sd_mon.load(Ordering::Acquire) {
+                        mask_mon.fetch_and(!bit, Ordering::Release);
+                        break;
                     }
-                });
-                Some(client)
-            }
-            Err(err) => {
-                if let Some(ref flag) = config.smpp_connected {
-                    flag.store(false, Ordering::Release);
+                    if cli_mon.is_connected() {
+                        mask_mon.fetch_or(bit, Ordering::Release);
+                    } else {
+                        mask_mon.fetch_and(!bit, Ordering::Release);
+                    }
                 }
-                tracing::warn!(worker = worker_id, error = %err, "failed to connect SMPP client");
-                None
-            }
+            });
         }
+        (Some(client), Some(dlr_rx))
     } else {
-        None
+        (None, None)
     };
 
     let per_worker_meta_cap = (MAX_TRACKED_META_TOTAL / num_workers.max(1)).max(4_096);
@@ -1188,6 +1324,8 @@ async fn run_worker_loop(
         ),
         msisdn_by_hash: HashMap::new(),
         msisdn_order: VecDeque::new(),
+        sms_dlr_map: HashMap::new(),
+        sms_dlr_order: VecDeque::new(),
         recent_delivered_primary: BloomFilter::with_false_pos(0.001)
             .expected_items(DELIVERED_BLOOM_ITEMS),
         recent_delivered_secondary: BloomFilter::with_false_pos(0.001)
@@ -1211,6 +1349,108 @@ async fn run_worker_loop(
         wal_replay,
         rcs_timeout: config.rcs_timeout,
     }));
+
+    // Correlate incoming SMPP Delivery Receipts (DLR) back to original msg_id/tenant.
+    if let Some(mut dlr_rx) = smpp_dlr_rx {
+        let st_dlr = Rc::clone(&local_state);
+        tokio::task::spawn_local(async move {
+            while let Some(dlr) = dlr_rx.recv().await {
+                let parsed = smpp_client::pdu::parse_dlr_fields(&dlr.text);
+                let delivered = parsed.is_delivered();
+                let mut st = st_dlr.borrow_mut();
+                let ctx = parsed
+                    .id
+                    .as_deref()
+                    .and_then(|id| st.sms_dlr_map.remove(id));
+
+                let (msg_id, msisdn, latency_us) = match ctx {
+                    Some(ref c) => (
+                        c.msg_id.clone(),
+                        c.msisdn.clone(),
+                        c.sent_at.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32,
+                    ),
+                    None => ("unknown-dlr".to_string(), dlr.source.clone(), 1000u32),
+                };
+
+                if delivered {
+                    st.metrics.delivered_sms.fetch_add(1, Ordering::Relaxed);
+                    if st.telemetry.is_enabled() {
+                        st.telemetry.emit(TelemetryEvent {
+                            message_id: msg_id.clone(),
+                            campaign_id: "camp-default",
+                            client_id: "default",
+                            msisdn_hash: xxh3_64(msisdn.as_bytes()),
+                            channel: "SMS",
+                            status: "DELIVERED_SMS",
+                            latency_us,
+                            timestamp_ms: TelemetryEvent::now_ms(),
+                        });
+                    }
+                    if st.demo_bus.has_subscribers() {
+                        st.demo_bus.emit_if_demo(
+                            &msg_id,
+                            &dlr.source,
+                            "SMS",
+                            "DELIVERED_SMS",
+                            Some(&dlr.text),
+                        );
+                    }
+                    if let Some(ref c) = ctx {
+                        if let Some(ref wh) = c.webhook {
+                            st.emit_client_callback(
+                                wh,
+                                "event",
+                                &c.msg_id,
+                                &c.msisdn,
+                                "delivered_sms",
+                                c.ext_id.clone(),
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    st.metrics.sms_failed.fetch_add(1, Ordering::Relaxed);
+                    if st.telemetry.is_enabled() {
+                        st.telemetry.emit(TelemetryEvent {
+                            message_id: msg_id.clone(),
+                            campaign_id: "camp-default",
+                            client_id: "default",
+                            msisdn_hash: xxh3_64(msisdn.as_bytes()),
+                            channel: "SMS",
+                            status: "FAILED_SMS",
+                            latency_us,
+                            timestamp_ms: TelemetryEvent::now_ms(),
+                        });
+                    }
+                    if let Some(ref c) = ctx {
+                        if let Some(ref wh) = c.webhook {
+                            let err_code = parsed
+                                .err
+                                .as_deref()
+                                .and_then(|e| e.parse::<u16>().ok());
+                            let err_msg = parsed
+                                .stat
+                                .clone()
+                                .unwrap_or_else(|| "SMS_UNDELIV".to_string());
+                            st.emit_client_callback(
+                                wh,
+                                "event",
+                                &c.msg_id,
+                                &c.msisdn,
+                                "sms_failed",
+                                c.ext_id.clone(),
+                                None,
+                                err_code,
+                                Some(err_msg),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Enqueue recovered pending WAL records into FSM + RBM dispatch pool
     // AFTER the HTTP edge listener is bound (when `server_ready` is supplied)
@@ -1270,11 +1510,17 @@ async fn run_worker_loop(
                             }
                         }
                         Ok(RbmOutcome::NoRcs) => {
-                            let mut st = st_inner.borrow_mut();
-                            let now = st.now_ms;
-                            st.capability_cache.mark_no_rcs(&msisdn, now);
-                            st.trigger_fallback(&msg_id);
-                            inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                            let job = {
+                                let mut st = st_inner.borrow_mut();
+                                let now = st.now_ms;
+                                st.capability_cache.mark_no_rcs(&msisdn, now);
+                                let job = st.trigger_fallback(&msg_id);
+                                inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                job
+                            };
+                            if let Some(j) = job {
+                                spawn_smpp_fallback(&st_inner, &inf_rbm, j);
+                            }
                         }
                         Ok(RbmOutcome::PermanentError(status)) => {
                             m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
@@ -1428,9 +1674,15 @@ async fn run_worker_loop(
                 {
                     m_rev.rbm_revokes_sent.fetch_add(1, Ordering::Relaxed);
                 }
-                let mut st = st_rev.borrow_mut();
-                st.trigger_fallback(&id);
-                inf_rev.store(st.fsm.len() as u64, Ordering::Relaxed);
+                let job = {
+                    let mut st = st_rev.borrow_mut();
+                    let job = st.trigger_fallback(&id);
+                    inf_rev.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    job
+                };
+                if let Some(j) = job {
+                    spawn_smpp_fallback(&st_rev, &inf_rev, j);
+                }
             });
         }
 
@@ -1478,11 +1730,17 @@ async fn run_worker_loop(
                         }
                     }
                     Ok(RbmOutcome::NoRcs) => {
-                        let mut st = st_dlq.borrow_mut();
-                        let now = st.now_ms;
-                        st.capability_cache.mark_no_rcs(&item.msisdn, now);
-                        st.trigger_fallback(&item.msg_id);
-                        inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        let job = {
+                            let mut st = st_dlq.borrow_mut();
+                            let now = st.now_ms;
+                            st.capability_cache.mark_no_rcs(&item.msisdn, now);
+                            let job = st.trigger_fallback(&item.msg_id);
+                            inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                            job
+                        };
+                        if let Some(j) = job {
+                            spawn_smpp_fallback(&st_dlq, &inf_dlq, j);
+                        }
                     }
                     Ok(RbmOutcome::PermanentError(status)) => {
                         m_dlq.rbm_errors.fetch_add(1, Ordering::Relaxed);
@@ -1498,32 +1756,48 @@ async fn run_worker_loop(
                     Ok(RbmOutcome::RetryableError {
                         retry_after_secs, ..
                     }) => {
-                        let mut st = st_dlq.borrow_mut();
-                        let min_delay = retry_after_secs.map(Duration::from_secs);
-                        if !st.push_dlq(
-                            item.msg_id.clone(),
-                            item.msisdn.clone(),
-                            item.payload,
-                            item.attempt,
-                            min_delay,
-                            false,
-                        ) {
-                            st.trigger_fallback(&item.msg_id);
-                            inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        let job = {
+                            let mut st = st_dlq.borrow_mut();
+                            let min_delay = retry_after_secs.map(Duration::from_secs);
+                            if !st.push_dlq(
+                                item.msg_id.clone(),
+                                item.msisdn.clone(),
+                                item.payload,
+                                item.attempt,
+                                min_delay,
+                                false,
+                            ) {
+                                let job = st.trigger_fallback(&item.msg_id);
+                                inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                job
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(j) = job {
+                            spawn_smpp_fallback(&st_dlq, &inf_dlq, j);
                         }
                     }
                     Err(_) => {
-                        let mut st = st_dlq.borrow_mut();
-                        if !st.push_dlq(
-                            item.msg_id.clone(),
-                            item.msisdn.clone(),
-                            item.payload,
-                            item.attempt,
-                            None,
-                            false,
-                        ) {
-                            st.trigger_fallback(&item.msg_id);
-                            inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        let job = {
+                            let mut st = st_dlq.borrow_mut();
+                            if !st.push_dlq(
+                                item.msg_id.clone(),
+                                item.msisdn.clone(),
+                                item.payload,
+                                item.attempt,
+                                None,
+                                false,
+                            ) {
+                                let job = st.trigger_fallback(&item.msg_id);
+                                inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                job
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(j) = job {
+                            spawn_smpp_fallback(&st_dlq, &inf_dlq, j);
                         }
                     }
                 }
@@ -1537,6 +1811,7 @@ async fn run_worker_loop(
         if *ticks % 100 == 0 {
             st.prune_expired_conversations();
             st.prune_expired_msg_meta();
+            st.prune_expired_sms_dlrs();
         }
         if st.wal_replay && *ticks % 600 == 0 {
             let min_pending_seg = st.fsm.values().map(|e| e.wal_seg_idx).min();
@@ -1754,9 +2029,15 @@ async fn run_worker_loop(
                     metrics
                         .callback_queue
                         .record(enqueued_at.elapsed().as_micros() as u64);
-                    let mut st = local_state.borrow_mut();
-                    st.trigger_fallback(&msg_id);
-                    inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    let job = {
+                        let mut st = local_state.borrow_mut();
+                        let job = st.trigger_fallback(&msg_id);
+                        inflight.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        job
+                    };
+                    if let Some(j) = job {
+                        spawn_smpp_fallback(&local_state, &inflight, j);
+                    }
                 }
                 Some(WorkerCommand::RbmWebhook {
                     msg_id,
@@ -2015,7 +2296,7 @@ async fn run_worker_loop(
                         }
 
                         let agent_gw_id = meta.as_ref().map(|m| m.agent_gw_id.clone());
-                        let known_no_rcs = {
+                        let (known_no_rcs, neg_cap_job) = {
                             let mut st = st_rc.borrow_mut();
                             let seg_idx = st.wal.active_segment_index();
                             st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
@@ -2043,13 +2324,18 @@ async fn run_worker_loop(
                             }
                             let now = st.now_ms;
                             let hit = st.capability_cache.is_known_no_rcs(&msisdn, now);
-                            if hit {
+                            let job = if hit {
                                 st.metrics.neg_cap_cache_hits.fetch_add(1, Ordering::Relaxed);
-                                st.trigger_fallback(&msg_id);
-                            }
+                                st.trigger_fallback(&msg_id)
+                            } else {
+                                None
+                            };
                             inf.store(st.fsm.len() as u64, Ordering::Relaxed);
-                            hit
+                            (hit, job)
                         };
+                        if let Some(j) = neg_cap_job {
+                            spawn_smpp_fallback(&st_rc, &inf, j);
+                        }
                         if known_no_rcs {
                             continue;
                         }
@@ -2095,11 +2381,17 @@ async fn run_worker_loop(
                                     }
                                 }
                                 Ok(RbmOutcome::NoRcs) => {
-                                    let mut st = st_inner.borrow_mut();
-                                    let now = st.now_ms;
-                                    st.capability_cache.mark_no_rcs(&msisdn, now);
-                                    st.trigger_fallback(&msg_id);
-                                    inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                    let job = {
+                                        let mut st = st_inner.borrow_mut();
+                                        let now = st.now_ms;
+                                        st.capability_cache.mark_no_rcs(&msisdn, now);
+                                        let job = st.trigger_fallback(&msg_id);
+                                        inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                        job
+                                    };
+                                    if let Some(j) = job {
+                                        spawn_smpp_fallback(&st_inner, &inf_rbm, j);
+                                    }
                                 }
                                 Ok(RbmOutcome::PermanentError(status)) => {
                                     m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);

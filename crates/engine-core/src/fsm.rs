@@ -274,17 +274,105 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Extracts and sanitizes rich RCS JSON payload into plain SMS text (<= 160 chars).
-pub fn rcs_payload_to_sms_text(payload: &[u8]) -> String {
-    let raw = extract_json_field(payload, b"\"text\"")
-        .or_else(|| extract_json_field(payload, b"\"description\""))
-        .or_else(|| extract_json_field(payload, b"\"title\""))
-        .or_else(|| extract_json_field(payload, b"\"body\""))
-        .unwrap_or("Mensagem RCS");
+/// Maximum SMS text length extracted from an RCS payload (10 GSM-7 multipart segments).
+const MAX_EXTRACTED_SMS_CHARS: usize = 1530;
 
-    let mut sanitized = String::with_capacity(raw.len().min(160));
+fn extract_card_text(card: &serde_json::Value) -> Option<String> {
+    let title = card
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desc = card
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (title, desc) {
+        (Some(t), Some(d)) => Some(format!("{t}: {d}")),
+        (Some(t), None) => Some(t.to_string()),
+        (None, Some(d)) => Some(d.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Structurally extracts and sanitizes a rich RCS JSON payload into plain SMS text.
+///
+/// Precedence (never accidentally matching suggestion chip `"text"` labels):
+/// 1. `contentMessage.text`
+/// 2. `contentMessage.richCard.standaloneCard.cardContent.{title,description}`
+/// 3. `contentMessage.richCard.carouselCard.cardContents[0].{title,description}`
+/// 4. Top-level `text` / `card` / `richCard` / `description` / `title` / `body`
+/// 5. Fallback `"Mensagem RCS"`
+///
+/// Properly unescapes JSON sequences and preserves full text (up to 1530 chars) so
+/// downstream GSM-7 / UCS-2 multipart SMS encoding can segment accurately.
+pub fn rcs_payload_to_sms_text(payload: &[u8]) -> String {
+    let extracted: Option<String> = serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| {
+            if let Some(cm) = v.get("contentMessage") {
+                if let Some(t) = cm
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(t.to_string());
+                }
+                if let Some(rc) = cm.get("richCard") {
+                    if let Some(cc) = rc
+                        .get("standaloneCard")
+                        .and_then(|sc| sc.get("cardContent"))
+                    {
+                        if let Some(s) = extract_card_text(cc) {
+                            return Some(s);
+                        }
+                    }
+                    if let Some(first) = rc
+                        .get("carouselCard")
+                        .and_then(|cc| cc.get("cardContents"))
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|arr| arr.first())
+                    {
+                        if let Some(s) = extract_card_text(first) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+
+            if let Some(t) = v
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(t.to_string());
+            }
+            if let Some(card) = v.get("card").or_else(|| v.get("richCard")) {
+                if let Some(s) = extract_card_text(card) {
+                    return Some(s);
+                }
+            }
+            for key in ["description", "title", "body"] {
+                if let Some(s) = v
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        });
+
+    let raw = extracted.as_deref().unwrap_or("Mensagem RCS");
+    let mut sanitized = String::with_capacity(raw.len().min(MAX_EXTRACTED_SMS_CHARS));
+    let mut count = 0usize;
     for ch in raw.chars() {
-        if sanitized.len() >= 160 {
+        if count >= MAX_EXTRACTED_SMS_CHARS {
             break;
         }
         if ch.is_control() {
@@ -292,25 +380,14 @@ pub fn rcs_payload_to_sms_text(payload: &[u8]) -> String {
         } else {
             sanitized.push(ch);
         }
+        count += 1;
     }
-    sanitized
-}
-
-fn extract_json_field<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
-    let pos = data.windows(key.len()).position(|w| w == key)?;
-    let mut i = pos + key.len();
-    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | b':') {
-        i += 1;
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "Mensagem RCS".to_string()
+    } else {
+        trimmed.to_string()
     }
-    if i >= data.len() || data[i] != b'"' {
-        return None;
-    }
-    i += 1;
-    let start = i;
-    while i < data.len() && data[i] != b'"' {
-        i += 1;
-    }
-    std::str::from_utf8(data.get(start..i)?).ok()
 }
 
 #[cfg(test)]
@@ -369,8 +446,31 @@ mod tests {
 
     #[test]
     fn sanitizes_rich_rcs_to_plain_sms() {
-        let payload = br#"{"msisdn":"+5511999990001","richCard":{"title":"Promo\nRelampago"}}"#;
-        let sms = rcs_payload_to_sms_text(payload);
-        assert_eq!(sms, "Promo\\nRelampago");
+        // Properly unescapes \n into space and ignores suggestion chip "text"
+        let card = serde_json::json!({
+            "contentMessage": {
+                "richCard": {
+                    "standaloneCard": {
+                        "cardContent": {
+                            "title": "Promo\nRelampago",
+                            "description": "Desconto de 50% hoje!",
+                            "suggestions": [
+                                { "reply": { "text": "Comprar agora" } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let sms = rcs_payload_to_sms_text(&serde_json::to_vec(&card).unwrap());
+        assert_eq!(sms, "Promo Relampago: Desconto de 50% hoje!");
+
+        // Preserves text > 160 chars for multipart SMS segmentation instead of truncating
+        let long_text = "x".repeat(240);
+        let long_payload = serde_json::json!({
+            "contentMessage": { "text": long_text }
+        });
+        let long_sms = rcs_payload_to_sms_text(&serde_json::to_vec(&long_payload).unwrap());
+        assert_eq!(long_sms.len(), 240);
     }
 }

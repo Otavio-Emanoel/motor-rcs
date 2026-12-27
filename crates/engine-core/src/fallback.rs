@@ -60,7 +60,7 @@ impl Default for FallbackPolicy {
 /// 3. Explicit `Whatsapp` or `Email` -> that channel.
 /// 4. `Sms` with `fallback_body.is_some()` or `fallback_template_id.is_some()` -> [`FallbackChannel::Sms`].
 /// 5. Default without explicit body/template -> [`FallbackChannel::Sms`] when
-///    `is_plain_text && text_len < 160`, otherwise [`FallbackChannel::None`].
+///    `is_plain_text && text_len <= 160`, otherwise [`FallbackChannel::None`].
 pub fn resolve_fallback_channel(
     agent_enabled: bool,
     msg_policy: &FallbackPolicy,
@@ -78,7 +78,7 @@ pub fn resolve_fallback_channel(
         FallbackChannel::Sms => {
             if msg_policy.fallback_body.is_some() || msg_policy.fallback_template_id.is_some() {
                 FallbackChannel::Sms
-            } else if is_plain_text && text_len < 160 {
+            } else if is_plain_text && text_len <= 160 {
                 FallbackChannel::Sms
             } else {
                 FallbackChannel::None
@@ -350,11 +350,11 @@ mod tests {
             FallbackChannel::Sms
         );
         assert_eq!(
-            resolve_fallback_channel(true, &default_policy, true, 159),
+            resolve_fallback_channel(true, &default_policy, true, 160),
             FallbackChannel::Sms
         );
         assert_eq!(
-            resolve_fallback_channel(true, &default_policy, true, 160),
+            resolve_fallback_channel(true, &default_policy, true, 161),
             FallbackChannel::None
         );
         assert_eq!(

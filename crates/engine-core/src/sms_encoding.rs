@@ -1,5 +1,12 @@
-//! GSM 03.38 (GSM-7), UCS-2 (UTF-16BE), PT-BR transliteration, and multipart
-//! UDH SMS segmentation for RCS-to-SMS fallback delivery.
+//! GSM 03.38 (GSM-7), UCS-2 (UTF-16BE), Unicode NFC normalization, PT-BR transliteration,
+//! and grapheme-safe multipart UDH SMS segmentation for RCS-to-SMS fallback delivery.
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Safety cap on multipart SMS segments per message (prevents unbounded SMS billing bombs).
+pub const MAX_SMS_SEGMENTS: usize = 10;
+const BLANK_FALLBACK_PLACEHOLDER: &str = "Mensagem RCS";
 
 /// SMS character encoding selected for SMPP `data_coding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,11 +192,12 @@ pub fn gsm7_septet_count(text: &str) -> Option<usize> {
     Some(total)
 }
 
-/// Transliterates common Latin/PT-BR accents, punctuation, and drops emojis/non-GSM
-/// characters so outbound fallback SMS stays within GSM-7 whenever possible.
+/// Normalizes to Unicode NFC, transliterates common Latin/PT-BR accents & punctuation,
+/// and drops emojis/non-GSM characters so outbound fallback SMS stays within GSM-7 whenever possible.
 pub fn transliterate_to_gsm7(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let nfc: String = text.nfc().collect();
+    let mut out = String::with_capacity(nfc.len());
+    for ch in nfc.chars() {
         if gsm7_septet_len(ch).is_some() {
             // Keep GSM-7 native characters (note: 'é', 'Ç', 'à' are native GSM-7,
             // while lowercase 'ç' and 'ã'/'õ'/'â'/'ê'/'ô'/'á'/'í'/'ó'/'ú' are not).
@@ -197,25 +205,27 @@ pub fn transliterate_to_gsm7(text: &str) -> String {
             continue;
         }
         match ch {
-            'á' | 'â' | 'ã' | 'ª' => out.push('a'),
-            'Á' | 'À' | 'Â' | 'Ã' => out.push('A'),
-            'ê' | 'ë' => out.push('e'),
-            'È' | 'Ê' | 'Ë' => out.push('E'),
-            'í' | 'î' | 'ï' => out.push('i'),
-            'Í' | 'Ì' | 'Î' | 'Ï' => out.push('I'),
-            'ó' | 'ô' | 'õ' | 'º' => out.push('o'),
-            'Ó' | 'Ò' | 'Ô' | 'Õ' => out.push('O'),
-            'ú' | 'û' => out.push('u'),
-            'Ú' | 'Ù' | 'Û' => out.push('U'),
-            'ç' => out.push('c'),
+            'á' | 'â' | 'ã' | 'ª' | 'ā' | 'ă' => out.push('a'),
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ā' | 'Ă' => out.push('A'),
+            'ê' | 'ë' | 'ē' | 'ĕ' => out.push('e'),
+            'È' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' => out.push('E'),
+            'í' | 'î' | 'ï' | 'ī' => out.push('i'),
+            'Í' | 'Ì' | 'Î' | 'Ï' | 'Ī' => out.push('I'),
+            'ó' | 'ô' | 'õ' | 'º' | 'ō' => out.push('o'),
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ō' => out.push('O'),
+            'ú' | 'û' | 'ū' => out.push('u'),
+            'Ú' | 'Ù' | 'Û' | 'Ū' => out.push('U'),
+            'ç' | 'ć' | 'č' => out.push('c'),
+            'Ć' | 'Č' => out.push('C'),
             'ý' | 'ÿ' => out.push('y'),
             'Ý' => out.push('Y'),
-            '‘' | '’' | '`' | '´' => out.push('\''),
+            '‘' | '’' | '`' | '´' | 'ʼ' => out.push('\''),
             '“' | '”' | '«' | '»' => out.push('"'),
-            '–' | '—' | '−' => out.push('-'),
+            '–' | '—' | '−' | '‐' => out.push('-'),
             '…' => out.push_str("..."),
-            '\u{00A0}' | '\t' => out.push(' '),
-            '°' => out.push_str("o"),
+            '•' | '·' => out.push('*'),
+            '\u{00A0}' | '\u{2007}' | '\u{202F}' | '\t' => out.push(' '),
+            '°' => out.push('o'),
             '×' => out.push('x'),
             '÷' => out.push('/'),
             _ => {
@@ -229,14 +239,22 @@ pub fn transliterate_to_gsm7(text: &str) -> String {
 /// Encodes `text` into one or more SMPP SMS segments using GSM-7 (160/153 septets)
 /// when possible or UCS-2 / UTF-16BE (70/67 code units) otherwise.
 ///
-/// Extended GSM-7 characters (2 septets) and UTF-16 surrogate pairs (2 code units)
-/// are never split across segment boundaries.
+/// - Normalizes input to Unicode NFC before encoding so decomposed accents stay GSM-7.
+/// - Guards blank/emoji-only fallback text with `"Mensagem RCS"` so zero-length SMS is never sent.
+/// - Extended GSM-7 characters (2 septets), UTF-16 surrogate pairs, and multi-codepoint
+///   Unicode grapheme clusters (ZWJ emojis, flags, skin-tone modifiers) are never split
+///   across segment boundaries.
+/// - Enforces [`MAX_SMS_SEGMENTS`] as a hard upper bound on multipart segment count.
 pub fn encode_sms_segments(text: &str, transliterate: bool, ref_num: u8) -> Vec<SmsSegment> {
-    let normalized = if transliterate {
+    let mut normalized = if transliterate {
         transliterate_to_gsm7(text)
     } else {
-        text.to_string()
+        text.nfc().collect()
     };
+
+    if normalized.trim().is_empty() && !text.trim().is_empty() {
+        normalized = BLANK_FALLBACK_PLACEHOLDER.to_string();
+    }
 
     if let Some(total_septets) = gsm7_septet_count(&normalized) {
         if total_septets <= 160 {
@@ -261,18 +279,21 @@ pub fn encode_sms_segments(text: &str, transliterate: bool, ref_num: u8) -> Vec<
             if current_septets + w > 153 && !current.is_empty() {
                 parts.push(std::mem::take(&mut current));
                 current_septets = 0;
+                if parts.len() >= MAX_SMS_SEGMENTS {
+                    break;
+                }
             }
             current.push(ch);
             current_septets += w;
         }
-        if !current.is_empty() {
+        if !current.is_empty() && parts.len() < MAX_SMS_SEGMENTS {
             parts.push(current);
         }
 
         return build_multipart_segments(parts, SmsEncoding::Gsm7, ref_num);
     }
 
-    // UCS-2 path (UTF-16BE, 70 single / 67 multipart code units).
+    // UCS-2 path (UTF-16BE, 70 single / 67 multipart code units) using extended grapheme clusters.
     let total_units: usize = normalized.chars().map(char::len_utf16).sum();
     if total_units <= 70 {
         let payload = encode_ucs2_be_bytes(&normalized);
@@ -291,16 +312,38 @@ pub fn encode_sms_segments(text: &str, transliterate: bool, ref_num: u8) -> Vec<
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_units = 0usize;
-    for ch in normalized.chars() {
-        let w = ch.len_utf16();
-        if current_units + w > 67 && !current.is_empty() {
-            parts.push(std::mem::take(&mut current));
-            current_units = 0;
+    for grapheme in normalized.graphemes(true) {
+        let g_units: usize = grapheme.chars().map(char::len_utf16).sum();
+        if g_units <= 67 {
+            if current_units + g_units > 67 && !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+                current_units = 0;
+                if parts.len() >= MAX_SMS_SEGMENTS {
+                    break;
+                }
+            }
+            current.push_str(grapheme);
+            current_units += g_units;
+        } else {
+            // Pathological single grapheme > 67 UTF-16 code units: split safely by char (surrogate-safe).
+            for ch in grapheme.chars() {
+                let w = ch.len_utf16();
+                if current_units + w > 67 && !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                    current_units = 0;
+                    if parts.len() >= MAX_SMS_SEGMENTS {
+                        break;
+                    }
+                }
+                current.push(ch);
+                current_units += w;
+            }
+            if parts.len() >= MAX_SMS_SEGMENTS {
+                break;
+            }
         }
-        current.push(ch);
-        current_units += w;
     }
-    if !current.is_empty() {
+    if !current.is_empty() && parts.len() < MAX_SMS_SEGMENTS {
         parts.push(current);
     }
 
@@ -312,11 +355,11 @@ fn build_multipart_segments(
     encoding: SmsEncoding,
     ref_num: u8,
 ) -> Vec<SmsSegment> {
-    let total_parts = parts.len().min(u8::MAX as usize) as u8;
+    let total_parts = parts.len().min(MAX_SMS_SEGMENTS).min(u8::MAX as usize) as u8;
     let is_multi = total_parts > 1;
     parts
         .into_iter()
-        .take(u8::MAX as usize)
+        .take(total_parts as usize)
         .enumerate()
         .map(|(idx, text)| {
             let part_num = (idx + 1) as u8;
@@ -431,5 +474,36 @@ mod tests {
                 .collect();
             assert_eq!(String::from_utf16(&units).unwrap(), seg.text);
         }
+    }
+
+    #[test]
+    fn nfc_normalizes_nfd_guards_emoji_only_preserves_zwj_and_caps_segments() {
+        // NFD decomposed "Promoc\u{0327}a\u{0303}o" (macOS/iOS style) normalizes to NFC -> GSM-7!
+        let nfd = "Promoc\u{0327}a\u{0303}o";
+        let segs_nfd = encode_sms_segments(nfd, true, 1);
+        assert_eq!(segs_nfd.len(), 1);
+        assert_eq!(segs_nfd[0].encoding, SmsEncoding::Gsm7);
+        assert_eq!(segs_nfd[0].text, "Promocao");
+
+        // Emoji-only text with transliteration must fall back to non-empty placeholder
+        let emoji_only = encode_sms_segments("🚀🚀🎉", true, 2);
+        assert_eq!(emoji_only.len(), 1);
+        assert_eq!(emoji_only[0].text, "Mensagem RCS");
+
+        // ZWJ family emoji ("👨‍👩‍👧‍👦" = 11 UTF-16 code units) at boundary must NOT be split across parts
+        let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
+        let mut msg = "a".repeat(60);
+        msg.push_str(family);
+        msg.push_str("fim");
+        let zwj_segs = encode_sms_segments(&msg, false, 3);
+        assert_eq!(zwj_segs.len(), 2);
+        assert_eq!(zwj_segs[0].text, "a".repeat(60));
+        assert!(zwj_segs[1].text.starts_with(family));
+
+        // Segment count capped at MAX_SMS_SEGMENTS
+        let giant = "a".repeat(5000);
+        let capped = encode_sms_segments(&giant, false, 4);
+        assert_eq!(capped.len(), MAX_SMS_SEGMENTS);
+        assert_eq!(capped[0].total_parts as usize, MAX_SMS_SEGMENTS);
     }
 }

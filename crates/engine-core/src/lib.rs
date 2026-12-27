@@ -141,7 +141,8 @@ pub struct EngineState {
     pub draining: Arc<AtomicBool>,
     pub wal_replay_remaining: Arc<AtomicU64>,
     pub smpp_required: bool,
-    pub smpp_connected: Arc<AtomicBool>,
+    /// Per-worker SMPP bind bitmask (bit `worker_id` set iff that worker's SMPP session is bound).
+    pub smpp_connected_mask: Arc<AtomicU64>,
 }
 
 impl EngineState {
@@ -225,7 +226,7 @@ impl EngineState {
             draining: Arc::new(AtomicBool::new(false)),
             wal_replay_remaining: Arc::new(AtomicU64::new(0)),
             smpp_required: false,
-            smpp_connected: Arc::new(AtomicBool::new(true)),
+            smpp_connected_mask: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 }
@@ -448,7 +449,16 @@ async fn try_debit_prepaid_guarded<'a>(
 fn is_ready(state: &EngineState) -> (bool, bool, bool, bool, bool) {
     let draining = state.draining.load(Ordering::Acquire);
     let wal_done = state.wal_replay_remaining.load(Ordering::Acquire) == 0;
-    let smpp_ok = !state.smpp_required || state.smpp_connected.load(Ordering::Acquire);
+    let worker_count = state.workers.len().min(64);
+    let expected_mask = if worker_count == 0 {
+        0u64
+    } else if worker_count == 64 {
+        u64::MAX
+    } else {
+        (1u64 << worker_count) - 1
+    };
+    let smpp_ok = !state.smpp_required
+        || (state.smpp_connected_mask.load(Ordering::Acquire) & expected_mask) == expected_mask;
     let oauth_ok = !state.oauth_required || state.oauth.has_credentials_configured();
     let ready = !draining && wal_done && smpp_ok && oauth_ok;
     (ready, draining, wal_done, smpp_ok, oauth_ok)
@@ -657,17 +667,22 @@ fn parse_rich_send(
     };
 
     // Enforce agent ownership when authenticated and the referenced agent exists in OLTP cache.
-    let (agent_enabled_fallback, agent_gw_id) = if let Some(agent) = oltp.agents.get(&agent_id) {
-        if authed && agent.account_id != account_id {
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!("agent_id {agent_id} does not belong to authenticated account"),
-            ));
-        }
-        (agent.enabled_fallback, agent.gw_id.clone())
-    } else {
-        (true, agent_id.clone())
-    };
+    let (agent_enabled_fallback, agent_gw_id, sms_sender_id) =
+        if let Some(agent) = oltp.agents.get(&agent_id) {
+            if authed && agent.account_id != account_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("agent_id {agent_id} does not belong to authenticated account"),
+                ));
+            }
+            (
+                agent.enabled_fallback,
+                agent.gw_id.clone(),
+                agent.sms_sender_id.clone(),
+            )
+        } else {
+            (true, agent_id.clone(), None)
+        };
     let webhook = v.get("webhook").and_then(parse_webhook_target);
 
     let has_fallback_fields = v.get("fallback_channel").is_some()
@@ -790,6 +805,7 @@ fn parse_rich_send(
         fallback_policy,
         billing_type,
         agent_enabled_fallback,
+        sms_sender_id,
         is_plain_text,
         text_len,
         transliterate_sms,
@@ -2342,7 +2358,7 @@ mod tests {
                 idempotency: None,
                 server_ready: None,
                 wal_replay_remaining: None,
-                smpp_connected: None,
+                smpp_connected_mask: None,
                 tenant_inflight: None,
             },
             Arc::clone(&metrics),

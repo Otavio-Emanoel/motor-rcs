@@ -1,6 +1,6 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -289,7 +289,7 @@ async fn main() -> anyhow::Result<()> {
     let (server_ready_tx, server_ready_rx) = watch::channel(false);
     let wal_replay_remaining = Arc::new(AtomicU64::new(num_workers as u64));
     let smpp_required = smpp_addr.is_some();
-    let smpp_connected = Arc::new(AtomicBool::new(!smpp_required));
+    let smpp_connected_mask = Arc::new(AtomicU64::new(if smpp_required { 0 } else { u64::MAX }));
     let tenant_inflight = Arc::new(dashmap::DashMap::new());
     let wal_max_segment_bytes = if args.wal_max_segment_mb > 0 {
         args.wal_max_segment_mb.saturating_mul(1024 * 1024)
@@ -330,7 +330,7 @@ async fn main() -> anyhow::Result<()> {
             idempotency: Some(Arc::clone(&idempotency)),
             server_ready: Some(server_ready_rx),
             wal_replay_remaining: Some(Arc::clone(&wal_replay_remaining)),
-            smpp_connected: Some(Arc::clone(&smpp_connected)),
+            smpp_connected_mask: Some(Arc::clone(&smpp_connected_mask)),
             tenant_inflight: Some(Arc::clone(&tenant_inflight)),
         },
         Arc::clone(&metrics),
@@ -413,7 +413,7 @@ async fn main() -> anyhow::Result<()> {
     state.telemetry = telemetry;
     state.wal_replay_remaining = wal_replay_remaining;
     state.smpp_required = smpp_required;
-    state.smpp_connected = smpp_connected;
+    state.smpp_connected_mask = smpp_connected_mask;
     let state = Arc::new(state);
 
     serve_until_asymmetric(

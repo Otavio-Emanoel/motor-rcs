@@ -173,7 +173,7 @@ async fn revoke_before_fallback_and_negative_capability_cache_lifecycle() {
             idempotency: None,
             server_ready: None,
             wal_replay_remaining: None,
-            smpp_connected: None,
+            smpp_connected_mask: None,
             tenant_inflight: None,
         },
         Arc::clone(&metrics),
@@ -387,7 +387,7 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
             idempotency: Some(Arc::clone(&idempotency)),
             server_ready: Some(server_ready_rx),
             wal_replay_remaining: Some(Arc::clone(&wal_replay_remaining)),
-            smpp_connected: None,
+            smpp_connected_mask: None,
             tenant_inflight: None,
         },
         Arc::clone(&metrics),
@@ -446,7 +446,7 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
             idempotency: None,
             server_ready: Some(pre_rx),
             wal_replay_remaining: None,
-            smpp_connected: None,
+            smpp_connected_mask: None,
             tenant_inflight: None,
         },
         Arc::clone(&metrics_pre),
@@ -597,7 +597,7 @@ async fn gsm7_and_ucs2_multipart_fallback_via_smpp() {
             idempotency: None,
             server_ready: None,
             wal_replay_remaining: None,
-            smpp_connected: None,
+            smpp_connected_mask: None,
             tenant_inflight: None,
         },
         Arc::clone(&metrics),
@@ -767,7 +767,7 @@ async fn credit_lease_enforces_402_and_oidc_ssrf_hmac_and_prometheus() {
             idempotency: None,
             server_ready: None,
             wal_replay_remaining: None,
-            smpp_connected: None,
+            smpp_connected_mask: None,
             tenant_inflight: None,
         },
         Arc::clone(&metrics),
@@ -964,5 +964,220 @@ async fn credit_lease_enforces_402_and_oidc_ssrf_hmac_and_prometheus() {
     assert!(verify_outbound_callback_signature(b"k", 123, b"{}", &sample_sig));
 
     let _ = tokio::time::timeout(Duration::from_secs(5), srv_handle).await;
+    let _ = std::fs::remove_dir_all(&wal_dir);
+}
+
+#[tokio::test]
+async fn smpp_retries_throttled_correlates_dlr_and_enforces_multi_worker_readiness_bitmask() {
+    use smpp_client::pdu::{
+        encode_bind_transceiver_resp, encode_deliver_sm, encode_submit_sm_resp, read_pdu,
+        write_pdu, CMD_BIND_TRANSCEIVER, CMD_BIND_TRANSCEIVER_RESP, CMD_DELIVER_SM,
+        CMD_SUBMIT_SM, CMD_SUBMIT_SM_RESP, ESME_ROK, ESME_RTHROTTLED,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    // Mock SMPP SMSC:
+    // - 1st submit_sm gets ESME_RTHROTTLED (0x58) -> worker must retry!
+    // - 2nd submit_sm gets ESME_ROK + id "smsc-ok-1" -> sends DELIVRD DLR
+    // - 3rd submit_sm gets ESME_ROK + id "smsc-fail-2" -> sends UNDELIV err:027 DLR
+    let smpp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smpp_addr = smpp_listener.local_addr().unwrap();
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let sub_srv = Arc::clone(&submit_count);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = smpp_listener.accept().await else {
+                break;
+            };
+            let sc = Arc::clone(&sub_srv);
+            tokio::spawn(async move {
+                loop {
+                    let Ok(pdu) = read_pdu(&mut sock).await else {
+                        break;
+                    };
+                    match pdu.command_id {
+                        CMD_BIND_TRANSCEIVER => {
+                            let body = encode_bind_transceiver_resp("smsc-test");
+                            let _ = write_pdu(
+                                &mut sock,
+                                CMD_BIND_TRANSCEIVER_RESP,
+                                ESME_ROK,
+                                pdu.sequence_number,
+                                &body,
+                            )
+                            .await;
+                        }
+                        CMD_SUBMIT_SM => {
+                            let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                let _ = write_pdu(
+                                    &mut sock,
+                                    CMD_SUBMIT_SM_RESP,
+                                    ESME_RTHROTTLED,
+                                    pdu.sequence_number,
+                                    b"\0",
+                                )
+                                .await;
+                            } else if n == 2 {
+                                let body = encode_submit_sm_resp("smsc-ok-1");
+                                let _ = write_pdu(
+                                    &mut sock,
+                                    CMD_SUBMIT_SM_RESP,
+                                    ESME_ROK,
+                                    pdu.sequence_number,
+                                    &body,
+                                )
+                                .await;
+                                let dlr = encode_deliver_sm(
+                                    "5511999990301",
+                                    "MotorRCS",
+                                    b"id:smsc-ok-1 sub:001 dlvrd:001 stat:DELIVRD err:000 text:ok",
+                                );
+                                let _ = write_pdu(&mut sock, CMD_DELIVER_SM, ESME_ROK, 100, &dlr).await;
+                            } else {
+                                let body = encode_submit_sm_resp("smsc-fail-2");
+                                let _ = write_pdu(
+                                    &mut sock,
+                                    CMD_SUBMIT_SM_RESP,
+                                    ESME_ROK,
+                                    pdu.sequence_number,
+                                    &body,
+                                )
+                                .await;
+                                let dlr = encode_deliver_sm(
+                                    "5511999990302",
+                                    "MotorRCS",
+                                    b"id:smsc-fail-2 sub:001 dlvrd:000 stat:UNDELIV err:027 text:",
+                                );
+                                let _ = write_pdu(&mut sock, CMD_DELIVER_SM, ESME_ROK, 101, &dlr).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    // Mock RBM always returns 404 NoRcs so every message enters SMPP fallback
+    let (rbm_listener, rbm_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = rbm_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::from_static(br#"{"error":"no_rcs"}"#)))
+                            .unwrap(),
+                    )
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let wal_dir = unique_wal_dir("smpp_retry_dlr_mask");
+    let metrics = Arc::new(EngineMetrics::default());
+    let smpp_mask = Arc::new(AtomicU64::new(0));
+    let workers = spawn_workers(
+        2,
+        &WorkerConfig {
+            ring_capacity: 64,
+            wal_dir: wal_dir.clone(),
+            wal_config: WalConfig {
+                sync_on_flush: false,
+                flush_interval: Duration::from_millis(2),
+                ..Default::default()
+            },
+            rbm_addr,
+            rbm_endpoint: None,
+            rbm_pool_size: 1,
+            oauth: None,
+            smpp_addr: Some(smpp_addr),
+            rcs_timeout: Duration::from_secs(5),
+            telemetry: None,
+            demo_bus: None,
+            optouts: None,
+            callback_dispatcher: None,
+            fallback_dispatcher: None,
+            billing: None,
+            wal_replay: true,
+            capability_cache: None,
+            idempotency: None,
+            server_ready: None,
+            wal_replay_remaining: None,
+            smpp_connected_mask: Some(Arc::clone(&smpp_mask)),
+            tenant_inflight: None,
+        },
+        Arc::clone(&metrics),
+    )
+    .unwrap();
+
+    // Wait for BOTH worker bits (0b11 == 3) to bind
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while (smpp_mask.load(Ordering::Acquire) & 0b11) != 0b11 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("both workers must set their SMPP bitmask bits");
+
+    let (eng_listener, eng_addr) = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut state = EngineState::new(workers, Arc::clone(&metrics), "sec".into());
+    state.smpp_required = true;
+    state.smpp_connected_mask = Arc::clone(&smpp_mask);
+    let state = Arc::new(state);
+    tokio::spawn(async move {
+        let _ = serve(eng_listener, state).await;
+    });
+
+    let mut client = connect_h2(eng_addr).await;
+
+    // Ready when both shards are bound
+    let ready1 = client
+        .send_request(Request::get("/health/ready").body(Full::new(Bytes::new())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready1.status(), StatusCode::OK);
+
+    // Send 2 messages -> 1st gets throttled then retries to DELIVRD; 2nd gets UNDELIV DLR
+    for (id, msisdn) in [("s1", "+5511999990301"), ("s2", "+5511999990302")] {
+        let req = Request::post("/v1/messages")
+            .body(Full::new(Bytes::from(format!(
+                r#"{{"id":"{id}","msisdn":"{msisdn}","text":"fallback durability"}}"#
+            ))))
+            .unwrap();
+        assert_eq!(client.send_request(req).await.unwrap().status(), StatusCode::ACCEPTED);
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.sent_sms.load(Ordering::Relaxed) < 2
+            || metrics.delivered_sms.load(Ordering::Relaxed) < 1
+            || metrics.sms_failed.load(Ordering::Relaxed) < 1
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expected 2 sent_sms (with retry), 1 delivered_sms (DELIVRD), 1 sms_failed (UNDELIV)");
+
+    assert!(submit_count.load(Ordering::SeqCst) >= 3);
+
+    // Simulating 1 shard losing SMPP bind must make /health/ready return 503
+    smpp_mask.fetch_and(!0b10, Ordering::Release);
+    let ready2 = client
+        .send_request(Request::get("/health/ready").body(Full::new(Bytes::new())).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
     let _ = std::fs::remove_dir_all(&wal_dir);
 }

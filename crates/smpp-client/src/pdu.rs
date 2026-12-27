@@ -1,4 +1,5 @@
-//! Binary SMPP 3.4 PDU codec (header + bind_transceiver, submit_sm, deliver_sm, enquire_link).
+//! Binary SMPP 3.4 PDU codec (header + bind_transceiver, submit_sm, deliver_sm, enquire_link, unbind),
+//! TON/NPI address inference, status code classification, and Delivery Receipt (DLR) parsing.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,6 +16,15 @@ pub const CMD_ENQUIRE_LINK: u32 = 0x0000_0015;
 pub const CMD_ENQUIRE_LINK_RESP: u32 = 0x8000_0015;
 
 pub const ESME_ROK: u32 = 0x0000_0000;
+pub const ESME_RSYSERR: u32 = 0x0000_0008;
+pub const ESME_RMSGQFUL: u32 = 0x0000_0014;
+pub const ESME_RTHROTTLED: u32 = 0x0000_0058;
+
+/// Returns `true` for transient SMPP 3.4 error statuses that should be retried with backoff.
+#[inline]
+pub const fn is_retryable_status(status: u32) -> bool {
+    matches!(status, ESME_RSYSERR | ESME_RMSGQFUL | ESME_RTHROTTLED)
+}
 
 /// Decoded raw SMPP 3.4 PDU frame.
 #[derive(Debug, Clone)]
@@ -23,6 +33,73 @@ pub struct RawPdu {
     pub command_status: u32,
     pub sequence_number: u32,
     pub body: Bytes,
+}
+
+/// Structured fields parsed from an SMPP 3.4 Delivery Receipt (`deliver_sm` short_message).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedDlr {
+    pub id: Option<String>,
+    pub stat: Option<String>,
+    pub err: Option<String>,
+}
+
+impl ParsedDlr {
+    /// Returns `true` when the DLR reports successful handset delivery (`DELIVRD`).
+    /// If `stat` is absent (non-standard test receipt), treats it as delivered.
+    #[inline]
+    pub fn is_delivered(&self) -> bool {
+        match self.stat.as_deref() {
+            Some(s) => s.eq_ignore_ascii_case("DELIVRD"),
+            None => true,
+        }
+    }
+}
+
+/// Parses standard SMPP 3.4 DLR text (`id:<id> sub:... dlvrd:... stat:<STAT> err:<ERR> ...`).
+pub fn parse_dlr_fields(text: &str) -> ParsedDlr {
+    let mut parsed = ParsedDlr::default();
+    for token in text.split_whitespace() {
+        let Some((k, v)) = token.split_once(':') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("id") && parsed.id.is_none() && !v.is_empty() {
+            parsed.id = Some(v.to_string());
+        } else if k.eq_ignore_ascii_case("stat") && parsed.stat.is_none() && !v.is_empty() {
+            parsed.stat = Some(v.to_ascii_uppercase());
+        } else if k.eq_ignore_ascii_case("err") && parsed.err.is_none() && !v.is_empty() {
+            parsed.err = Some(v.to_string());
+        }
+    }
+    parsed
+}
+
+/// Infers SMPP 3.4 `(TON, NPI, cleaned_address)` for a source or destination address.
+///
+/// - Source alphanumeric sender ID (contains non-digits, e.g. `"MotorRCS"`): `TON=5, NPI=0`,
+///   trimmed to at most 11 ASCII characters per GSM 03.40 / SMPP 3.4.
+/// - Short code (1..=6 digits): `TON=3, NPI=0`.
+/// - International E.164/numeric: leading `+` stripped, `TON=1, NPI=1`.
+pub fn infer_ton_npi_and_clean(addr: &str, is_dest: bool) -> (u8, u8, String) {
+    let trimmed = addr.trim();
+    if !is_dest {
+        let stripped = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let all_digits = !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_digit());
+        if !all_digits {
+            let clean: String = trimmed.chars().filter(|c| c.is_ascii()).take(11).collect();
+            return (5, 0, clean);
+        }
+        if stripped.len() <= 6 {
+            return (3, 0, stripped.to_string());
+        }
+        return (1, 1, stripped.to_string());
+    }
+
+    let stripped = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !stripped.is_empty() && stripped.len() <= 6 && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        (3, 0, stripped.to_string())
+    } else {
+        (1, 1, stripped.to_string())
+    }
 }
 
 /// Reads a single SMPP 3.4 PDU frame from an async stream.
@@ -123,8 +200,10 @@ pub fn encode_submit_sm(source: &str, destination: &str, short_message: &[u8]) -
 }
 
 /// Encodes `submit_sm` with explicit `esm_class` (e.g. `0x40` for UDHI),
-/// `data_coding` (`0x00` GSM-7, `0x08` UCS-2), and optional SMPP SAR TLVs
-/// `(ref_num, total_segments, segment_seqnum)`.
+/// `data_coding` (`0x00` GSM-7, `0x08` UCS-2), inferred TON/NPI + stripped `+`,
+/// and optional SMPP SAR TLVs `(ref_num, total_segments, segment_seqnum)`.
+///
+/// Per SMPP 3.4, UDHI (`esm_class & 0x40`) and SAR TLVs are mutually exclusive.
 pub fn encode_submit_sm_advanced(
     source: &str,
     destination: &str,
@@ -133,15 +212,23 @@ pub fn encode_submit_sm_advanced(
     short_message: &[u8],
     sar: Option<(u16, u8, u8)>,
 ) -> BytesMut {
+    debug_assert!(
+        !((esm_class & 0x40) != 0 && sar.is_some()),
+        "SMPP 3.4 forbids combining UDHI (esm_class 0x40) with SAR TLVs"
+    );
+
+    let (src_ton, src_npi, src_clean) = infer_ton_npi_and_clean(source, false);
+    let (dst_ton, dst_npi, dst_clean) = infer_ton_npi_and_clean(destination, true);
+
     let extra = if sar.is_some() { 16 } else { 0 };
     let mut body = BytesMut::with_capacity(64 + short_message.len() + extra);
     put_cstr(&mut body, b""); // service_type
-    body.put_u8(1); // source_addr_ton (international)
-    body.put_u8(1); // source_addr_npi (ISDN)
-    put_cstr(&mut body, source.as_bytes());
-    body.put_u8(1); // dest_addr_ton
-    body.put_u8(1); // dest_addr_npi
-    put_cstr(&mut body, destination.as_bytes());
+    body.put_u8(src_ton);
+    body.put_u8(src_npi);
+    put_cstr(&mut body, src_clean.as_bytes());
+    body.put_u8(dst_ton);
+    body.put_u8(dst_npi);
+    put_cstr(&mut body, dst_clean.as_bytes());
     body.put_u8(esm_class); // esm_class (0x40 = UDHI when UDH prepended)
     body.put_u8(0); // protocol_id
     body.put_u8(0); // priority_flag

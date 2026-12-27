@@ -2,11 +2,12 @@
 //! `submit_sm_resp`, and asynchronous `deliver_sm` (DLR `stat:DELIVRD`).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use smpp_client::next_sequence_number;
 use smpp_client::pdu::{
     decode_sm_fields, encode_bind_transceiver_resp, encode_deliver_sm, encode_pdu_into,
     encode_submit_sm_resp, read_cstr, read_pdu, CMD_BIND_TRANSCEIVER, CMD_BIND_TRANSCEIVER_RESP,
@@ -69,7 +70,7 @@ async fn handle_session(
         }
     });
 
-    let dlr_seq = Arc::new(AtomicU64::new(1));
+    let dlr_seq = Arc::new(AtomicU32::new(1));
 
     loop {
         let pdu = match read_pdu(&mut reader).await {
@@ -119,7 +120,7 @@ async fn handle_session(
                             "id:{msg_id} sub:001 dlvrd:001 stat:DELIVRD err:000 text:ok"
                         );
                         let dlr_body = encode_deliver_sm(&destination, &source, dlr_text.as_bytes());
-                        let seq = dlr_seq_ref.fetch_add(1, Ordering::Relaxed) as u32;
+                        let seq = next_sequence_number(&dlr_seq_ref);
                         let mut frame = BytesMut::with_capacity(16 + dlr_body.len());
                         encode_pdu_into(&mut frame, CMD_DELIVER_SM, ESME_ROK, seq, &dlr_body);
                         if dlr_tx.send(frame.to_vec()).await.is_ok() {
