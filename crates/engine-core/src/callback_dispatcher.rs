@@ -3,19 +3,24 @@
 //! with full jitter.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// Maximum number of pending callback jobs buffered before non-blocking drop.
 pub const CALLBACK_QUEUE_CAPACITY: usize = 32_768;
@@ -117,6 +122,8 @@ impl ClientCallbackPayload {
 /// Non-blocking, bounded async callback dispatcher backed by a Tokio worker pool.
 pub struct ClientCallbackDispatcher {
     tx: Option<mpsc::Sender<ClientCallbackJob>>,
+    signing_secret: Option<Arc<Vec<u8>>>,
+    allow_private_ips: bool,
     pub enqueued: AtomicU64,
     pub delivered: AtomicU64,
     pub failed: AtomicU64,
@@ -128,6 +135,8 @@ impl ClientCallbackDispatcher {
     pub fn noop() -> Arc<Self> {
         Arc::new(Self {
             tx: None,
+            signing_secret: None,
+            allow_private_ips: false,
             enqueued: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -135,15 +144,22 @@ impl ClientCallbackDispatcher {
         })
     }
 
-    /// Starts a bounded dispatcher with a single lock-free receiver task and up to
-    /// `worker_count.max(1)` concurrent outbound HTTP deliveries gated by a semaphore.
-    ///
-    /// The background task holds only a [`Weak`] reference to the dispatcher so dropping
-    /// the returned [`Arc`] closes the channel and shuts down cleanly.
+    /// Starts a bounded dispatcher with default test settings (`allow_private_ips = true`, no HMAC signing).
     pub fn start(worker_count: usize) -> Arc<Self> {
+        Self::start_with_config(worker_count, None, true)
+    }
+
+    /// Starts a bounded dispatcher with explicit HMAC-SHA256 signing secret and SSRF policy.
+    pub fn start_with_config(
+        worker_count: usize,
+        signing_secret: Option<Vec<u8>>,
+        allow_private_ips: bool,
+    ) -> Arc<Self> {
         let (tx, rx) = mpsc::channel(CALLBACK_QUEUE_CAPACITY);
         let dispatcher = Arc::new(Self {
             tx: Some(tx),
+            signing_secret: signing_secret.filter(|s| !s.is_empty()).map(Arc::new),
+            allow_private_ips,
             enqueued: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -195,9 +211,16 @@ async fn dispatch_coordinator_loop(
             drop(permit);
             break;
         }
+        let Some(cfg_owner) = weak.upgrade() else {
+            drop(permit);
+            break;
+        };
+        let signing_secret = cfg_owner.signing_secret.clone();
+        let allow_private_ips = cfg_owner.allow_private_ips;
+        drop(cfg_owner);
         let weak_job = weak.clone();
         tokio::spawn(async move {
-            let ok = deliver_with_retries(&job).await;
+            let ok = deliver_with_retries(&job, signing_secret.as_deref(), allow_private_ips).await;
             if let Some(dispatcher) = weak_job.upgrade() {
                 if ok {
                     dispatcher.delivered.fetch_add(1, Ordering::Relaxed);
@@ -211,7 +234,11 @@ async fn dispatch_coordinator_loop(
     tracing::debug!("callback dispatcher coordinator stopping");
 }
 
-async fn deliver_with_retries(job: &ClientCallbackJob) -> bool {
+async fn deliver_with_retries(
+    job: &ClientCallbackJob,
+    signing_secret: Option<&Vec<u8>>,
+    allow_private_ips: bool,
+) -> bool {
     let payload = ClientCallbackPayload::from_job(job);
     let body = match payload.to_json_bytes() {
         Ok(b) => b,
@@ -222,8 +249,17 @@ async fn deliver_with_retries(job: &ClientCallbackJob) -> bool {
     };
 
     let salt = xxhash_rust::xxh3::xxh3_64(job.message_id.as_bytes());
+    let secret_bytes = signing_secret.map(|v| v.as_slice());
     for attempt in 0..MAX_ATTEMPTS {
-        match post_json_http1(&job.target.url, &job.target.headers, body.clone()).await {
+        match post_json_http1_with_policy(
+            &job.target.url,
+            &job.target.headers,
+            body.clone(),
+            secret_bytes,
+            allow_private_ips,
+        )
+        .await
+        {
             Ok(status) if status.is_success() => return true,
             Ok(status) if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() => {
                 tracing::debug!(
@@ -385,12 +421,130 @@ pub(crate) fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, HttpPostError> 
     })
 }
 
-pub(crate) async fn post_json_http1(
+/// Returns `true` if `ip` belongs to a loopback, private, link-local (metadata),
+/// CGNAT, unspecified, multicast, broadcast, or reserved range forbidden for outbound webhooks.
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
+                || (o[0] == 198 && (18..=19).contains(&o[1])) // Benchmarking 198.18.0.0/15
+                || o[0] >= 240 // Reserved 240.0.0.0/4
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(mapped));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xFE00) == 0xFC00 // Unique local fc00::/7
+                || (seg[0] & 0xFFC0) == 0xFE80 // Link-local unicast fe80::/10
+        }
+    }
+}
+
+/// Computes `sha256=<hex>` over `HMAC_SHA256(secret, "{timestamp_secs}.{body}")`.
+pub fn sign_outbound_callback(secret: &[u8], timestamp_secs: u64, body: &[u8]) -> String {
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    let ts_prefix = format!("{timestamp_secs}.");
+    mac.update(ts_prefix.as_bytes());
+    mac.update(body);
+    let tag = mac.finalize().into_bytes();
+    let mut hex = String::with_capacity(7 + tag.len() * 2);
+    hex.push_str("sha256=");
+    for b in tag {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Constant-time verification of an outbound callback `X-Signature` header (`sha256=<hex>`).
+pub fn verify_outbound_callback_signature(
+    secret: &[u8],
+    timestamp_secs: u64,
+    body: &[u8],
+    sig_header: &str,
+) -> bool {
+    let Some(hex_part) = sig_header.trim().strip_prefix("sha256=") else {
+        return false;
+    };
+    if hex_part.len() != 64 {
+        return false;
+    }
+    let mut expected = [0u8; 32];
+    for (i, out) in expected.iter_mut().enumerate() {
+        let Ok(byte) = u8::from_str_radix(&hex_part[i * 2..i * 2 + 2], 16) else {
+            return false;
+        };
+        *out = byte;
+    }
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
+    let ts_prefix = format!("{timestamp_secs}.");
+    mac.update(ts_prefix.as_bytes());
+    mac.update(body);
+    mac.verify_slice(&expected).is_ok()
+}
+
+pub(crate) async fn post_json_http1_with_policy(
     url: &str,
     custom_headers: &HashMap<String, String>,
     body: Bytes,
+    signing_secret: Option<&[u8]>,
+    allow_private_ips: bool,
 ) -> Result<StatusCode, HttpPostError> {
     let parsed = parse_http_url(url)?;
+
+    // Resolve DNS once and connect directly to the validated SocketAddr to prevent DNS rebinding.
+    let target_addr: SocketAddr = if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        if !allow_private_ips && is_forbidden_ip(ip) {
+            return Err(HttpPostError::Fatal(format!(
+                "blocked SSRF destination IP: {ip}"
+            )));
+        }
+        SocketAddr::new(ip, parsed.port)
+    } else {
+        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
+        )
+        .await
+        .map_err(|_| HttpPostError::Retryable("dns resolve timeout".to_string()))?
+        .map_err(|e| HttpPostError::Retryable(format!("dns resolve error: {e}")))?
+        .collect();
+        if addrs.is_empty() {
+            return Err(HttpPostError::Fatal("dns resolved to zero addresses".to_string()));
+        }
+        if !allow_private_ips {
+            for addr in &addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(HttpPostError::Fatal(format!(
+                        "blocked SSRF destination IP: {}",
+                        addr.ip()
+                    )));
+                }
+            }
+        }
+        addrs[0]
+    };
+
+    let signed_ts_and_sig = signing_secret.map(|secret| {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let sig = sign_outbound_callback(secret, ts, &body);
+        (ts.to_string(), sig)
+    });
 
     let mut req = Request::builder()
         .method(Method::POST)
@@ -405,6 +559,12 @@ pub(crate) async fn post_json_http1(
             if trimmed.is_empty() || is_hop_by_hop_header(trimmed) {
                 continue;
             }
+            if signed_ts_and_sig.is_some()
+                && (trimmed.eq_ignore_ascii_case("x-signature")
+                    || trimmed.eq_ignore_ascii_case("x-timestamp"))
+            {
+                continue;
+            }
             let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) else {
                 tracing::debug!(header = %trimmed, "skipping invalid callback header name");
                 continue;
@@ -416,6 +576,15 @@ pub(crate) async fn post_json_http1(
             headers.insert(name, value);
         }
 
+        if let Some((ts, sig)) = signed_ts_and_sig {
+            if let Ok(ts_val) = HeaderValue::from_str(&ts) {
+                headers.insert(HeaderName::from_static("x-timestamp"), ts_val);
+            }
+            if let Ok(sig_val) = HeaderValue::from_str(&sig) {
+                headers.insert(HeaderName::from_static("x-signature"), sig_val);
+            }
+        }
+
         if !headers.contains_key(CONTENT_TYPE) {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
@@ -425,13 +594,10 @@ pub(crate) async fn post_json_http1(
         headers.insert(CONNECTION, HeaderValue::from_static("close"));
     }
 
-    let stream = tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect((parsed.host.as_str(), parsed.port)),
-    )
-    .await
-    .map_err(|_| HttpPostError::Retryable("connect timeout".to_string()))?
-    .map_err(|e| HttpPostError::Retryable(format!("connect error: {e}")))?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+        .await
+        .map_err(|_| HttpPostError::Retryable("connect timeout".to_string()))?
+        .map_err(|e| HttpPostError::Retryable(format!("connect error: {e}")))?;
 
     let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
@@ -801,5 +967,96 @@ mod tests {
         assert!(!queued);
         assert_eq!(dispatcher.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(dispatcher.enqueued.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ssrf_filter_blocks_private_loopback_metadata_cgnat_and_ipv6_mapped() {
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "172.16.0.1",
+            "192.168.1.10",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "expected {bad} to be blocked");
+        }
+        for ok in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"] {
+            let ip: IpAddr = ok.parse().unwrap();
+            assert!(!is_forbidden_ip(ip), "expected {ok} to be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_loopback_when_disallowed_and_signs_when_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // SSRF blocked when allow_private_ips = false
+        let strict = ClientCallbackDispatcher::start_with_config(1, None, false);
+        assert!(strict.enqueue(ClientCallbackJob {
+            target: WebhookTarget {
+                url: format!("http://{addr}/blocked"),
+                headers: HashMap::new(),
+            },
+            callback_type: "event",
+            message_id: "m-ssrf".to_string(),
+            msisdn: "+5511999990001".to_string(),
+            event_name: "SENT".to_string(),
+            ext_id: None,
+            error_code: None,
+            error_message: None,
+            data: None,
+            timestamp_ms: 1,
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while strict.failed.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Signed callback when allow_private_ips = true
+        let secret = b"top-secret-hmac-key";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+            req
+        });
+        let signed = ClientCallbackDispatcher::start_with_config(1, Some(secret.to_vec()), true);
+        assert!(signed.enqueue(ClientCallbackJob {
+            target: WebhookTarget {
+                url: format!("http://{addr}/signed"),
+                headers: HashMap::new(),
+            },
+            callback_type: "event",
+            message_id: "m-signed".to_string(),
+            msisdn: "+5511999990002".to_string(),
+            event_name: "DELIVERED".to_string(),
+            ext_id: None,
+            error_code: None,
+            error_message: None,
+            data: None,
+            timestamp_ms: 2,
+        }));
+        let req = server.await.unwrap();
+        let ts: u64 = req.headers.get("x-timestamp").unwrap().parse().unwrap();
+        let sig = req.headers.get("x-signature").unwrap();
+        assert!(verify_outbound_callback_signature(secret, ts, &req.body, sig));
+        assert!(!verify_outbound_callback_signature(b"wrong", ts, &req.body, sig));
     }
 }

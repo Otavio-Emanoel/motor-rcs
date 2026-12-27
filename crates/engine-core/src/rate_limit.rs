@@ -59,14 +59,28 @@ impl ThreadLocalRateLimiter {
     /// Checks and consumes `1.0` token for `client_id`.
     #[inline]
     pub fn allow(&mut self, client_id: &[u8]) -> bool {
+        self.allow_with_rate(client_id, self.default_capacity, self.default_refill_per_sec)
+    }
+
+    /// Checks and consumes `1.0` token for `client_id` using an explicit per-tenant
+    /// `burst` capacity and `tps` refill rate.
+    #[inline]
+    pub fn allow_with_rate(&mut self, client_id: &[u8], burst: f64, tps: f64) -> bool {
         let key = xxh3_64(client_id);
         let now = Instant::now();
-        let cap = self.default_capacity;
-        let rate = self.default_refill_per_sec;
+        let cap = burst.max(1.0);
+        let rate = tps.max(1.0);
         let bucket = self
             .buckets
             .entry(key)
             .or_insert_with(|| TokenBucket::new(cap, rate, now));
+        if (bucket.capacity - cap).abs() > f64::EPSILON
+            || (bucket.refill_per_sec - rate).abs() > f64::EPSILON
+        {
+            bucket.capacity = cap;
+            bucket.refill_per_sec = rate;
+            bucket.tokens = bucket.tokens.min(cap);
+        }
         bucket.try_consume(1.0, now)
     }
 }

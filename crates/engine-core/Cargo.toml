@@ -21,6 +21,7 @@ fastbloom = { workspace = true }
 uuid = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+rsa = { workspace = true }
 sqlx = { workspace = true }
 dashmap = { workspace = true }
 hdrhistogram = { workspace = true }

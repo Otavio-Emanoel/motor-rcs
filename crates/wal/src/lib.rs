@@ -1,9 +1,11 @@
 //! Append-only Write-Ahead Log (WAL) with 64 KB LZ4-compressed blocks and
 //! asynchronous Group Commit (`sync_data` every 5 ms or 500 records).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -23,12 +25,23 @@ pub const WAL_TAG_PENDING: &[u8] = b"P\0";
 /// Tag prefix marking a completed outbound message record in the WAL.
 pub const WAL_TAG_COMPLETED: &[u8] = b"D\0";
 
+/// Tag prefix marking a pending outbound message record in the WAL (V2, optional idem hash).
+pub const WAL_TAG_PENDING_V2: &[u8] = b"Q\0";
+
 /// Uncompleted outbound message recovered during WAL crash replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWalRecord {
     pub msg_id: String,
     pub msisdn: String,
     pub payload: Bytes,
+    pub idem_hash: Option<u128>,
+}
+
+/// Full replay state recovered from one or more WAL segments.
+#[derive(Debug, Clone, Default)]
+pub struct WalReplayState {
+    pub pending: Vec<PendingWalRecord>,
+    pub seen_idem_hashes: Vec<u128>,
 }
 
 /// Encodes a pending outbound WAL record:
@@ -53,6 +66,46 @@ pub fn encode_pending(msg_id: &str, msisdn: &str, payload: &[u8]) -> Bytes {
     buf.extend_from_slice(msg_id_bytes);
     buf.extend_from_slice(&msisdn_len.to_le_bytes());
     buf.extend_from_slice(msisdn_bytes);
+    buf.extend_from_slice(payload);
+    Bytes::from(buf)
+}
+
+/// Encodes a pending outbound WAL record with an optional `Idempotency-Key` hash (V2 when `Some`).
+///
+/// Format for V2:
+/// `b"Q\0" + msg_id_len(u16 LE) + msg_id + msisdn_len(u16 LE) + msisdn + has_idem(u8) + [idem_u128 LE] + payload`.
+pub fn encode_pending_with_idem(
+    msg_id: &str,
+    msisdn: &str,
+    idem_hash: Option<u128>,
+    payload: &[u8],
+) -> Bytes {
+    let Some(h) = idem_hash else {
+        return encode_pending(msg_id, msisdn, payload);
+    };
+    let msg_id_bytes = msg_id.as_bytes();
+    let msisdn_bytes = msisdn.as_bytes();
+    let msg_id_len = u16::try_from(msg_id_bytes.len())
+        .expect("WAL msg_id length exceeds u16::MAX bytes");
+    let msisdn_len = u16::try_from(msisdn_bytes.len())
+        .expect("WAL msisdn length exceeds u16::MAX bytes");
+
+    let total = WAL_TAG_PENDING_V2.len()
+        + 2
+        + msg_id_bytes.len()
+        + 2
+        + msisdn_bytes.len()
+        + 1
+        + 16
+        + payload.len();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(WAL_TAG_PENDING_V2);
+    buf.extend_from_slice(&msg_id_len.to_le_bytes());
+    buf.extend_from_slice(msg_id_bytes);
+    buf.extend_from_slice(&msisdn_len.to_le_bytes());
+    buf.extend_from_slice(msisdn_bytes);
+    buf.push(1u8);
+    buf.extend_from_slice(&h.to_le_bytes());
     buf.extend_from_slice(payload);
     Bytes::from(buf)
 }
@@ -95,6 +148,49 @@ fn decode_pending(raw: &[u8]) -> Option<PendingWalRecord> {
         msg_id,
         msisdn,
         payload,
+        idem_hash: None,
+    })
+}
+
+fn decode_pending_v2(raw: &[u8]) -> Option<PendingWalRecord> {
+    let rest = raw.strip_prefix(WAL_TAG_PENDING_V2)?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let msg_id_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() < msg_id_len + 2 {
+        return None;
+    }
+    let msg_id = std::str::from_utf8(&rest[..msg_id_len]).ok()?.to_string();
+    let rest = &rest[msg_id_len..];
+    let msisdn_len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+    let rest = rest.get(2..)?;
+    if rest.len() < msisdn_len + 1 {
+        return None;
+    }
+    let msisdn = std::str::from_utf8(&rest[..msisdn_len]).ok()?.to_string();
+    let rest = &rest[msisdn_len..];
+    let has_idem = rest[0];
+    let rest = &rest[1..];
+    let (idem_hash, rest) = match has_idem {
+        0 => (None, rest),
+        1 => {
+            if rest.len() < 16 {
+                return None;
+            }
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&rest[..16]);
+            (Some(u128::from_le_bytes(arr)), &rest[16..])
+        }
+        _ => return None,
+    };
+    let payload = Bytes::copy_from_slice(rest);
+    Some(PendingWalRecord {
+        msg_id,
+        msisdn,
+        payload,
+        idem_hash,
     })
 }
 
@@ -122,6 +218,10 @@ pub struct WalConfig {
     pub flush_interval: Duration,
     /// Whether to call `File::sync_data` on each group commit (default: true).
     pub sync_on_flush: bool,
+    /// Pre-allocate WAL segment files to this size in bytes using `posix_fallocate` (default: 0 = disabled).
+    pub preallocate_bytes: u64,
+    /// Rotate to a new sibling segment when the active file reaches this many bytes (default: 0 = disabled).
+    pub max_segment_bytes: u64,
 }
 
 impl Default for WalConfig {
@@ -131,7 +231,121 @@ impl Default for WalConfig {
             max_batch_records: 500,
             flush_interval: Duration::from_millis(5),
             sync_on_flush: true,
+            preallocate_bytes: 0,
+            max_segment_bytes: 0,
         }
+    }
+}
+
+fn segment_path(base: &Path, seg_idx: u64) -> PathBuf {
+    if seg_idx == 0 {
+        base.to_path_buf()
+    } else {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(format!(".seg.{seg_idx:06}"));
+        PathBuf::from(s)
+    }
+}
+
+fn list_segment_paths(base: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if base.exists() {
+        paths.push((0u64, base.to_path_buf()));
+    }
+    let Some(base_name) = base.file_name().and_then(|n| n.to_str()) else {
+        return paths.into_iter().map(|(_, p)| p).collect();
+    };
+    let prefix = format!("{base_name}.seg.");
+    let parent = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(name_str) = name.to_str() {
+                if let Some(num_str) = name_str.strip_prefix(&prefix) {
+                    if let Ok(idx) = num_str.parse::<u64>() {
+                        paths.push((idx.max(1), entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    paths.sort_by_key(|(idx, _)| *idx);
+    paths.into_iter().map(|(_, p)| p).collect()
+}
+
+fn preallocate_file(file: &File, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let len = i64::try_from(bytes).unwrap_or(i64::MAX);
+        // Safety: fd belongs to `file` which stays open for the duration of the syscall.
+        let rc = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };
+        if rc != 0 {
+            tracing::warn!(rc, bytes, "posix_fallocate failed; continuing without preallocation");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, bytes);
+    }
+}
+
+fn find_wal_write_offset(file: &mut File) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; BLOCK_HEADER_SIZE];
+    let mut offset = 0u64;
+    loop {
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        if header == [0u8; BLOCK_HEADER_SIZE] {
+            break;
+        }
+        if header[0..4] != BLOCK_MAGIC {
+            break;
+        }
+        let comp_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as u64;
+        let next = offset
+            .saturating_add(BLOCK_HEADER_SIZE as u64)
+            .saturating_add(comp_len);
+        if file.seek(SeekFrom::Start(next)).is_err() {
+            break;
+        }
+        offset = next;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    Ok(offset)
+}
+
+fn open_wal_segment(path: &Path, preallocate_bytes: u64) -> io::Result<(File, u64)> {
+    if preallocate_bytes > 0 {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let current_len = file.metadata()?.len();
+        let write_offset = if current_len == 0 {
+            preallocate_file(&file, preallocate_bytes);
+            file.seek(SeekFrom::Start(0))?;
+            0
+        } else {
+            let off = find_wal_write_offset(&mut file)?;
+            if current_len < preallocate_bytes {
+                preallocate_file(&file, preallocate_bytes);
+                file.seek(SeekFrom::Start(off))?;
+            }
+            off
+        };
+        Ok((file, write_offset))
+    } else {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
     }
 }
 
@@ -203,7 +417,14 @@ impl WalWriter {
             }
         }
 
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let existing = list_segment_paths(&path);
+        let initial_seg_idx = if existing.len() > 1 {
+            (existing.len() as u64) - 1
+        } else {
+            0
+        };
+        let active_path = segment_path(&path, initial_seg_idx);
+        let (file, initial_offset) = open_wal_segment(&active_path, config.preallocate_bytes)?;
         let (tx, rx) = mpsc::sync_channel::<WalCommand>(16_384);
         let (committed_tx, committed_rx) = watch::channel(0u64);
         let io_error = Arc::new(AtomicBool::new(false));
@@ -211,6 +432,7 @@ impl WalWriter {
 
         let worker_err = Arc::clone(&io_error);
         let worker_stats = Arc::clone(&stats);
+        let worker_base = path.clone();
         let worker_name = format!(
             "wal-writer-{}",
             path.file_name()
@@ -221,7 +443,17 @@ impl WalWriter {
         let worker = thread::Builder::new()
             .name(worker_name)
             .spawn(move || {
-                run_wal_loop(file, config, rx, committed_tx, worker_err, worker_stats);
+                run_wal_loop(
+                    worker_base,
+                    initial_seg_idx,
+                    initial_offset,
+                    file,
+                    config,
+                    rx,
+                    committed_tx,
+                    worker_err,
+                    worker_stats,
+                );
             })?;
 
         Ok(Self {
@@ -359,9 +591,12 @@ impl BatchBuffers {
 }
 
 fn flush_batch(
+    base_path: &Path,
+    seg_idx: &mut u64,
+    seg_written: &mut u64,
+    config: &WalConfig,
     writer: &mut BufWriter<File>,
     bufs: &mut BatchBuffers,
-    sync_on_flush: bool,
     committed_tx: &watch::Sender<u64>,
     stats: &SharedStats,
 ) -> io::Result<()> {
@@ -373,6 +608,22 @@ fn flush_batch(
 
         let compressed_len = lz4_flex::block::compress_into(&bufs.raw, &mut bufs.compressed)
             .map_err(|e| io::Error::other(format!("LZ4 compress error: {e}")))?;
+
+        let block_total = (BLOCK_HEADER_SIZE + compressed_len) as u64;
+        if config.max_segment_bytes > 0
+            && *seg_written > 0
+            && seg_written.saturating_add(block_total) > config.max_segment_bytes
+        {
+            writer.flush()?;
+            if config.sync_on_flush {
+                writer.get_ref().sync_data()?;
+            }
+            *seg_idx += 1;
+            let next_path = segment_path(base_path, *seg_idx);
+            let (next_file, next_off) = open_wal_segment(&next_path, config.preallocate_bytes)?;
+            *writer = BufWriter::with_capacity(config.block_size + BLOCK_HEADER_SIZE, next_file);
+            *seg_written = next_off;
+        }
 
         let raw_len = bufs.raw.len() as u32;
         let comp_len = compressed_len as u32;
@@ -387,8 +638,9 @@ fn flush_batch(
         writer.write_all(&header)?;
         writer.write_all(&bufs.compressed[..compressed_len])?;
         writer.flush()?;
+        *seg_written = seg_written.saturating_add(block_total);
 
-        if sync_on_flush {
+        if config.sync_on_flush {
             writer.get_ref().sync_data()?;
             stats.fsync_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -402,7 +654,7 @@ fn flush_batch(
             .fetch_add(raw_len as u64, Ordering::Relaxed);
         stats
             .compressed_bytes_written
-            .fetch_add((BLOCK_HEADER_SIZE + compressed_len) as u64, Ordering::Relaxed);
+            .fetch_add(block_total, Ordering::Relaxed);
 
         bufs.reset();
     }
@@ -414,7 +666,11 @@ fn flush_batch(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wal_loop(
+    base_path: PathBuf,
+    mut seg_idx: u64,
+    mut seg_written: u64,
     file: File,
     config: WalConfig,
     rx: mpsc::Receiver<WalCommand>,
@@ -498,9 +754,12 @@ fn run_wal_loop(
 
         if should_flush {
             if let Err(err) = flush_batch(
+                &base_path,
+                &mut seg_idx,
+                &mut seg_written,
+                &config,
                 &mut writer,
                 &mut bufs,
-                config.sync_on_flush,
                 &committed_tx,
                 &stats,
             ) {
@@ -542,6 +801,10 @@ impl WalReader {
                 Err(e) => return Err(e),
             }
 
+            if header == [0u8; BLOCK_HEADER_SIZE] {
+                // Trailing zero-filled region produced by posix_fallocate marks logical EOF.
+                break;
+            }
             if header[0..4] != BLOCK_MAGIC {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -600,38 +863,83 @@ impl WalReader {
         Ok(records)
     }
 
+    /// Replays framed lifecycle records across this file and returns both
+    /// uncompleted pending records and all seen `Idempotency-Key` hashes.
+    pub fn replay_state(&mut self) -> io::Result<WalReplayState> {
+        let records = self.read_all_records()?;
+        Ok(replay_records_into_state(records))
+    }
+
+    /// Replays framed lifecycle records across `base_path` and any rotated
+    /// `.seg.XXXXXX` sibling files in order.
+    pub fn replay_state_from_base(base_path: impl AsRef<Path>) -> io::Result<WalReplayState> {
+        let paths = list_segment_paths(base_path.as_ref());
+        let mut all_records = Vec::new();
+        for p in paths {
+            let mut reader = WalReader::open(&p)?;
+            all_records.extend(reader.read_all_records()?);
+        }
+        Ok(replay_records_into_state(all_records))
+    }
+
     /// Replays framed lifecycle records and returns all uncompleted pending
     /// records in their original enqueue order. Legacy raw records that do not
     /// carry a valid pending/completed frame tag are silently ignored.
     pub fn replay_pending(&mut self) -> io::Result<Vec<PendingWalRecord>> {
-        let records = self.read_all_records()?;
-        let mut pending: HashMap<String, (usize, PendingWalRecord)> = HashMap::new();
-        let mut next_order = 0usize;
+        Ok(self.replay_state()?.pending)
+    }
+}
 
-        for raw in records {
-            if raw.starts_with(WAL_TAG_PENDING) {
-                if let Some(rec) = decode_pending(&raw) {
-                    let key = rec.msg_id.clone();
-                    match pending.get_mut(&key) {
-                        Some((_, existing)) => {
-                            *existing = rec;
-                        }
-                        None => {
-                            pending.insert(key, (next_order, rec));
-                            next_order += 1;
-                        }
+fn replay_records_into_state(records: Vec<Vec<u8>>) -> WalReplayState {
+    let mut pending: HashMap<String, (usize, PendingWalRecord)> = HashMap::new();
+    let mut seen_idem_set: HashSet<u128> = HashSet::new();
+    let mut seen_idem_hashes: Vec<u128> = Vec::new();
+    let mut next_order = 0usize;
+
+    for raw in records {
+        if raw.starts_with(WAL_TAG_PENDING_V2) {
+            if let Some(rec) = decode_pending_v2(&raw) {
+                if let Some(h) = rec.idem_hash {
+                    if seen_idem_set.insert(h) {
+                        seen_idem_hashes.push(h);
                     }
                 }
-            } else if raw.starts_with(WAL_TAG_COMPLETED) {
-                if let Some(msg_id) = decode_completed(&raw) {
-                    pending.remove(&msg_id);
+                let key = rec.msg_id.clone();
+                match pending.get_mut(&key) {
+                    Some((_, existing)) => {
+                        *existing = rec;
+                    }
+                    None => {
+                        pending.insert(key, (next_order, rec));
+                        next_order += 1;
+                    }
                 }
             }
+        } else if raw.starts_with(WAL_TAG_PENDING) {
+            if let Some(rec) = decode_pending(&raw) {
+                let key = rec.msg_id.clone();
+                match pending.get_mut(&key) {
+                    Some((_, existing)) => {
+                        *existing = rec;
+                    }
+                    None => {
+                        pending.insert(key, (next_order, rec));
+                        next_order += 1;
+                    }
+                }
+            }
+        } else if raw.starts_with(WAL_TAG_COMPLETED) {
+            if let Some(msg_id) = decode_completed(&raw) {
+                pending.remove(&msg_id);
+            }
         }
+    }
 
-        let mut remaining: Vec<(usize, PendingWalRecord)> = pending.into_values().collect();
-        remaining.sort_by_key(|(order, _)| *order);
-        Ok(remaining.into_iter().map(|(_, rec)| rec).collect())
+    let mut remaining: Vec<(usize, PendingWalRecord)> = pending.into_values().collect();
+    remaining.sort_by_key(|(order, _)| *order);
+    WalReplayState {
+        pending: remaining.into_iter().map(|(_, rec)| rec).collect(),
+        seen_idem_hashes,
     }
 }
 
@@ -688,6 +996,7 @@ mod tests {
             max_batch_records: 500,
             flush_interval: Duration::from_secs(10),
             sync_on_flush: false,
+            ..Default::default()
         };
 
         let writer = WalWriter::open(&path, config).unwrap();
@@ -719,6 +1028,7 @@ mod tests {
             max_batch_records: 10_000,
             flush_interval: Duration::from_secs(10),
             sync_on_flush: false,
+            ..Default::default()
         };
 
         let writer = WalWriter::open(&path, config).unwrap();
@@ -801,11 +1111,13 @@ mod tests {
                     msg_id: "m3".into(),
                     msisdn: "+5511999990003".into(),
                     payload: Bytes::from_static(b"p3"),
+                    idem_hash: None,
                 },
                 PendingWalRecord {
                     msg_id: "m4".into(),
                     msisdn: "+5511999990004".into(),
                     payload: Bytes::from_static(b"p4"),
+                    idem_hash: None,
                 },
             ]
         );
@@ -846,9 +1158,63 @@ mod tests {
                 msg_id: "m2".into(),
                 msisdn: "+5511999990020".into(),
                 payload: Bytes::from_static(b"world"),
+                idem_hash: None,
             }]
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn replay_state_hydrates_idem_hashes_with_prealloc_and_rotation() {
+        let path = temp_wal_path("v2_prealloc_rot");
+        let config = WalConfig {
+            block_size: 256,
+            max_batch_records: 2,
+            flush_interval: Duration::from_millis(5),
+            sync_on_flush: false,
+            preallocate_bytes: 16 * 1024,
+            max_segment_bytes: 128,
+        };
+
+        let h1 = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        let h2 = 0xCAFE_BABE_DEAD_BEEF_0123_4567_89AB_CDEFu128;
+
+        let writer = WalWriter::open(&path, config).unwrap();
+        writer
+            .enqueue_bytes(encode_pending_with_idem("m1", "+5511999990001", Some(h1), b"p1"))
+            .unwrap();
+        writer
+            .enqueue_bytes(encode_pending_with_idem("m2", "+5511999990002", Some(h2), b"p2"))
+            .unwrap();
+        writer.flush().await.unwrap();
+        writer.enqueue_bytes(encode_completed("m1")).unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        // Reopen preallocated file and append one more record
+        let reopen_cfg = WalConfig {
+            sync_on_flush: false,
+            preallocate_bytes: 16 * 1024,
+            max_segment_bytes: 128,
+            ..Default::default()
+        };
+        let writer2 = WalWriter::open(&path, reopen_cfg).unwrap();
+        writer2
+            .enqueue_bytes(encode_pending_with_idem("m3", "+5511999990003", None, b"p3"))
+            .unwrap();
+        writer2.flush().await.unwrap();
+        drop(writer2);
+
+        let state = WalReader::replay_state_from_base(&path).unwrap();
+        assert_eq!(state.seen_idem_hashes.len(), 2);
+        assert!(state.seen_idem_hashes.contains(&h1));
+        assert!(state.seen_idem_hashes.contains(&h2));
+        let ids: Vec<&str> = state.pending.iter().map(|r| r.msg_id.as_str()).collect();
+        assert_eq!(ids, vec!["m2", "m3"]);
+
+        for p in list_segment_paths(&path) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

@@ -19,6 +19,7 @@ async fn main() {
             max_batch_records: 500,
             flush_interval: Duration::from_millis(5),
             sync_on_flush: true,
+            ..Default::default()
         },
     )
     .expect("failed to open WAL");

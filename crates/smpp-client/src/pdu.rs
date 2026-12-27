@@ -119,7 +119,22 @@ pub fn encode_bind_transceiver_resp(system_id: &str) -> BytesMut {
 
 /// Encodes `submit_sm` body for a destination MSISDN and short message text.
 pub fn encode_submit_sm(source: &str, destination: &str, short_message: &[u8]) -> BytesMut {
-    let mut body = BytesMut::with_capacity(64 + short_message.len());
+    encode_submit_sm_advanced(source, destination, 0x00, 0x00, short_message, None)
+}
+
+/// Encodes `submit_sm` with explicit `esm_class` (e.g. `0x40` for UDHI),
+/// `data_coding` (`0x00` GSM-7, `0x08` UCS-2), and optional SMPP SAR TLVs
+/// `(ref_num, total_segments, segment_seqnum)`.
+pub fn encode_submit_sm_advanced(
+    source: &str,
+    destination: &str,
+    esm_class: u8,
+    data_coding: u8,
+    short_message: &[u8],
+    sar: Option<(u16, u8, u8)>,
+) -> BytesMut {
+    let extra = if sar.is_some() { 16 } else { 0 };
+    let mut body = BytesMut::with_capacity(64 + short_message.len() + extra);
     put_cstr(&mut body, b""); // service_type
     body.put_u8(1); // source_addr_ton (international)
     body.put_u8(1); // source_addr_npi (ISDN)
@@ -127,18 +142,34 @@ pub fn encode_submit_sm(source: &str, destination: &str, short_message: &[u8]) -
     body.put_u8(1); // dest_addr_ton
     body.put_u8(1); // dest_addr_npi
     put_cstr(&mut body, destination.as_bytes());
-    body.put_u8(0); // esm_class
+    body.put_u8(esm_class); // esm_class (0x40 = UDHI when UDH prepended)
     body.put_u8(0); // protocol_id
     body.put_u8(0); // priority_flag
     put_cstr(&mut body, b""); // schedule_delivery_time
     put_cstr(&mut body, b""); // validity_period
     body.put_u8(1); // registered_delivery (request DLR)
     body.put_u8(0); // replace_if_present_flag
-    body.put_u8(0); // data_coding (GSM7 / ASCII)
+    body.put_u8(data_coding); // data_coding (0x00 GSM-7, 0x08 UCS-2)
     body.put_u8(0); // sm_default_msg_id
     let len = short_message.len().min(254) as u8;
     body.put_u8(len);
     body.put_slice(&short_message[..len as usize]);
+
+    if let Some((ref_num, total_parts, part_num)) = sar {
+        // sar_msg_ref_num (0x020C)
+        body.put_u16(0x020C);
+        body.put_u16(2);
+        body.put_u16(ref_num);
+        // sar_total_segments (0x020E)
+        body.put_u16(0x020E);
+        body.put_u16(1);
+        body.put_u8(total_parts);
+        // sar_segment_seqnum (0x020F)
+        body.put_u16(0x020F);
+        body.put_u16(1);
+        body.put_u8(part_num);
+    }
+
     body
 }
 

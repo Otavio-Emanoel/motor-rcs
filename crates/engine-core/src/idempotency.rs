@@ -96,6 +96,22 @@ impl RotatingIdempotencyFilter {
         shard.check_and_insert(key_u128)
     }
 
+    /// Computes the deterministic `u128` hash stored in the WAL for `Idempotency-Key`.
+    #[inline]
+    pub fn hash_key(raw_key: &[u8]) -> u128 {
+        parse_key_u128(raw_key)
+    }
+
+    /// Hydrates a previously persisted `Idempotency-Key` hash into the primary window
+    /// on boot (e.g. during `--wal-replay`) so recent retries remain deduplicated.
+    #[inline]
+    pub fn hydrate_hash(&self, key_u128: u128) {
+        let shard_idx = (key_u128 as usize) & (NUM_SHARDS - 1);
+        let mut shard = self.shards[shard_idx].lock().unwrap();
+        shard.primary.insert(&key_u128);
+        shard.primary_exact.insert(key_u128);
+    }
+
     /// Forces rotation on all shards (useful for deterministic testing).
     pub fn force_rotate(&self) {
         for shard in &self.shards {
@@ -142,5 +158,17 @@ mod tests {
         // After 2nd rotation, secondary is evicted -> key is accepted again
         filter.force_rotate();
         assert!(filter.check_and_insert(key.as_bytes()));
+    }
+
+    #[test]
+    fn hydrate_hash_blocks_replayed_duplicate_after_restart() {
+        let key = b"client-retry-key-42";
+        let hash = RotatingIdempotencyFilter::hash_key(key);
+
+        let restarted_filter = RotatingIdempotencyFilter::new(10_000, 0.001, Duration::from_secs(300));
+        restarted_filter.hydrate_hash(hash);
+
+        assert!(!restarted_filter.check_and_insert(key));
+        assert!(restarted_filter.check_and_insert(b"client-retry-key-43"));
     }
 }

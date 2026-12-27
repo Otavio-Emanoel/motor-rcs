@@ -2,13 +2,16 @@
 
 pub mod billing;
 pub mod callback_dispatcher;
+pub mod capability_cache;
 pub mod conversation_router;
+pub mod credit_lease;
 pub mod demo;
 pub mod dlq;
 pub mod fallback;
 pub mod fsm;
 pub mod idempotency;
 pub mod oauth;
+pub mod oidc;
 pub mod oltp;
 pub mod phone;
 pub mod pubsub;
@@ -17,13 +20,14 @@ pub mod rbm_payload;
 pub mod rbm_pool;
 pub mod ring;
 pub mod routing;
+pub mod sms_encoding;
 pub mod telemetry;
 pub mod worker;
 
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +49,8 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::billing::BillingTracker;
 use crate::callback_dispatcher::{ClientCallbackDispatcher, WebhookTarget};
+use crate::capability_cache::NegativeCapabilityCache;
+use crate::credit_lease::{CreditLeaseManager, DebitOutcome};
 use crate::demo::{query_clickhouse_history, read_rss_mb, set_rbm_number_capability, DemoEventBus};
 use crate::fallback::{FallbackChannel, FallbackPolicy, MultichannelFallbackDispatcher};
 use crate::fsm::{
@@ -52,12 +58,14 @@ use crate::fsm::{
 };
 use crate::idempotency::RotatingIdempotencyFilter;
 use crate::oauth::OAuthTokenManager;
+use crate::oidc::OidcVerifier;
 use crate::oltp::OltpCache;
 use crate::phone::OptOutRegistry;
 use crate::pubsub::ParsedRbmEvent;
 use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::rbm_payload::CanonicalMessage;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
+use crate::telemetry::TelemetryCollector;
 use crate::worker::{
     BatchMessage, ClickCommand, EngineMetrics, RbmWebhookEvent, SendMessageMeta, WorkerCommand,
     WorkerHandle,
@@ -66,12 +74,16 @@ use crate::worker::{
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
 static WEBHOOK_OK_BODY: &[u8] = br#"{"status":"OK"}"#;
 static UNAUTHORIZED_BODY: &[u8] = br#"{"error":"invalid_hmac_signature"}"#;
+static OIDC_UNAUTHORIZED_BODY: &[u8] = br#"{"error":"invalid_oidc_token"}"#;
 static AUTH_REQUIRED_BODY: &[u8] = br#"{"error":"unauthorized"}"#;
 static BAD_REQUEST_BODY: &[u8] = br#"{"error":"missing_msisdn"}"#;
 static OPTOUT_BLOCKED_BODY: &[u8] = br#"{"error":"optout_blocked"}"#;
 static DUPLICATE_BODY: &[u8] = br#"{"error":"duplicate_idempotency_key"}"#;
 static RATE_LIMIT_BODY: &[u8] = br#"{"error":"rate_limit_exceeded"}"#;
+static TENANT_INFLIGHT_BODY: &[u8] = br#"{"error":"tenant_inflight_limit_exceeded"}"#;
+static INSUFFICIENT_CREDITS_BODY: &[u8] = br#"{"error":"insufficient_credits"}"#;
 static OVERLOADED_BODY: &[u8] = br#"{"error":"ring_buffer_full"}"#;
+static DRAINING_BODY: &[u8] = br#"{"error":"server_draining"}"#;
 static WAL_ERR_BODY: &[u8] = br#"{"error":"wal_persistence_error"}"#;
 static NOT_FOUND_BODY: &[u8] = br#"{"error":"not_found"}"#;
 static HEALTH_BODY: &[u8] = b"ok";
@@ -95,15 +107,27 @@ pub struct EngineState {
     pub rate_limit_burst: f64,
     pub rate_limit_tps: f64,
     pub max_inflight_per_worker: u64,
+    pub max_inflight_per_tenant: u64,
+    pub tenant_inflight: Arc<dashmap::DashMap<String, AtomicU64>>,
     pub hmac_secret: Vec<u8>,
     pub hmac_template: hmac::Hmac<sha2::Sha512>,
     pub next_msg_seq: AtomicU64,
     pub require_auth: bool,
     pub optouts: Arc<OptOutRegistry>,
     pub billing: Arc<BillingTracker>,
+    pub credit_leases: Option<Arc<CreditLeaseManager>>,
+    pub enforce_credit_lease: bool,
     pub callback_dispatcher: Arc<ClientCallbackDispatcher>,
     pub fallback_dispatcher: Arc<MultichannelFallbackDispatcher>,
     pub oauth: Arc<OAuthTokenManager>,
+    pub oauth_required: bool,
+    pub oidc_verifier: Option<Arc<OidcVerifier>>,
+    pub capability_cache: Arc<NegativeCapabilityCache>,
+    pub telemetry: Arc<TelemetryCollector>,
+    pub draining: Arc<AtomicBool>,
+    pub wal_replay_remaining: Arc<AtomicU64>,
+    pub smpp_required: bool,
+    pub smpp_connected: Arc<AtomicBool>,
 }
 
 impl EngineState {
@@ -158,15 +182,27 @@ impl EngineState {
             rate_limit_burst: 500_000.0,
             rate_limit_tps: 500_000.0,
             max_inflight_per_worker: 16_384,
+            max_inflight_per_tenant: 16_384,
+            tenant_inflight: Arc::new(dashmap::DashMap::new()),
             hmac_template: make_hmac_template(hmac_secret.as_bytes()),
             hmac_secret: hmac_secret.into_bytes(),
             next_msg_seq: AtomicU64::new(1),
             require_auth: false,
             optouts: Arc::new(OptOutRegistry::new()),
             billing: Arc::new(BillingTracker::new()),
+            credit_leases: None,
+            enforce_credit_lease: false,
             callback_dispatcher: ClientCallbackDispatcher::noop(),
             fallback_dispatcher: MultichannelFallbackDispatcher::new(None, None),
             oauth: Arc::new(OAuthTokenManager::new()),
+            oauth_required: false,
+            oidc_verifier: None,
+            capability_cache: Arc::new(NegativeCapabilityCache::default()),
+            telemetry: TelemetryCollector::noop(),
+            draining: Arc::new(AtomicBool::new(false)),
+            wal_replay_remaining: Arc::new(AtomicU64::new(0)),
+            smpp_required: false,
+            smpp_connected: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -229,6 +265,209 @@ fn check_auth(
     } else {
         Ok(x_api_key.and_then(|k| state.oltp.resolve_client_by_api_key(k)))
     }
+}
+
+struct TenantInflightGuard {
+    map: Arc<dashmap::DashMap<String, AtomicU64>>,
+    tenant: String,
+    units: u64,
+}
+
+impl TenantInflightGuard {
+    fn try_acquire(
+        map: &Arc<dashmap::DashMap<String, AtomicU64>>,
+        tenant: &str,
+        units: u64,
+        limit: u64,
+    ) -> Option<Self> {
+        let entry = map
+            .entry(tenant.to_string())
+            .or_insert_with(|| AtomicU64::new(0));
+        let prev = entry.fetch_add(units, Ordering::AcqRel);
+        if prev.saturating_add(units) > limit {
+            entry.fetch_sub(units, Ordering::AcqRel);
+            return None;
+        }
+        drop(entry);
+        Some(Self {
+            map: Arc::clone(map),
+            tenant: tenant.to_string(),
+            units,
+        })
+    }
+}
+
+impl Drop for TenantInflightGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.map.get(&self.tenant) {
+            entry.fetch_sub(self.units, Ordering::AcqRel);
+        }
+    }
+}
+
+#[inline]
+fn worker_inflight_stats(workers: &[WorkerHandle]) -> (u64, u64, u64) {
+    if workers.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut min_v = u64::MAX;
+    let mut max_v = 0u64;
+    let mut total = 0u64;
+    for w in workers {
+        let inf = w.inflight();
+        if inf < min_v {
+            min_v = inf;
+        }
+        if inf > max_v {
+            max_v = inf;
+        }
+        total = total.saturating_add(inf);
+    }
+    (min_v, max_v, total)
+}
+
+#[inline]
+fn worker_can_accept(state: &EngineState, worker_idx: usize, is_high: bool) -> bool {
+    let inf = state.workers[worker_idx].inflight();
+    let cap = if is_high {
+        state.max_inflight_per_worker
+    } else {
+        // Reserve top 20% exclusively for high-priority sends and webhooks.
+        (state.max_inflight_per_worker.saturating_mul(4) / 5).max(1)
+    };
+    inf < cap
+}
+
+fn is_ready(state: &EngineState) -> (bool, bool, bool, bool, bool) {
+    let draining = state.draining.load(Ordering::Acquire);
+    let wal_done = state.wal_replay_remaining.load(Ordering::Acquire) == 0;
+    let smpp_ok = !state.smpp_required || state.smpp_connected.load(Ordering::Acquire);
+    let oauth_ok = !state.oauth_required || state.oauth.has_credentials_configured();
+    let ready = !draining && wal_done && smpp_ok && oauth_ok;
+    (ready, draining, wal_done, smpp_ok, oauth_ok)
+}
+
+fn format_prometheus_metrics(state: &EngineState) -> String {
+    let m = &state.metrics;
+    let cbq = m.callback_queue.snapshot();
+    let (w_min, w_max, w_total) = worker_inflight_stats(&state.workers);
+    let (ready, draining, wal_done, smpp_ok, _) = is_ready(state);
+    format!(
+        "# TYPE motor_rcs_accepted_total counter\n\
+motor_rcs_accepted_total {}\n\
+# TYPE motor_rcs_dispatched_rbm_total counter\n\
+motor_rcs_dispatched_rbm_total {}\n\
+# TYPE motor_rcs_delivered_rcs_total counter\n\
+motor_rcs_delivered_rcs_total {}\n\
+# TYPE motor_rcs_read_rcs_total counter\n\
+motor_rcs_read_rcs_total {}\n\
+# TYPE motor_rcs_inbound_mo_total counter\n\
+motor_rcs_inbound_mo_total {}\n\
+# TYPE motor_rcs_fallback_sms_total counter\n\
+motor_rcs_fallback_sms_total {}\n\
+# TYPE motor_rcs_sent_sms_total counter\n\
+motor_rcs_sent_sms_total {}\n\
+# TYPE motor_rcs_delivered_sms_total counter\n\
+motor_rcs_delivered_sms_total {}\n\
+# TYPE motor_rcs_sms_failed_total counter\n\
+motor_rcs_sms_failed_total {}\n\
+# TYPE motor_rcs_sms_multipart_segments_total counter\n\
+motor_rcs_sms_multipart_segments_total {}\n\
+# TYPE motor_rcs_rbm_revokes_sent_total counter\n\
+motor_rcs_rbm_revokes_sent_total {}\n\
+# TYPE motor_rcs_neg_cap_cache_hits_total counter\n\
+motor_rcs_neg_cap_cache_hits_total {}\n\
+# TYPE motor_rcs_late_rcs_discarded_total counter\n\
+motor_rcs_late_rcs_discarded_total {}\n\
+# TYPE motor_rcs_hmac_invalid_total counter\n\
+motor_rcs_hmac_invalid_total {}\n\
+# TYPE motor_rcs_oidc_auth_ok_total counter\n\
+motor_rcs_oidc_auth_ok_total {}\n\
+# TYPE motor_rcs_oidc_auth_failed_total counter\n\
+motor_rcs_oidc_auth_failed_total {}\n\
+# TYPE motor_rcs_rate_limited_total counter\n\
+motor_rcs_rate_limited_total {}\n\
+# TYPE motor_rcs_tenant_inflight_limited_total counter\n\
+motor_rcs_tenant_inflight_limited_total {}\n\
+# TYPE motor_rcs_insufficient_credits_total counter\n\
+motor_rcs_insufficient_credits_total {}\n\
+# TYPE motor_rcs_ring_full_total counter\n\
+motor_rcs_ring_full_total {}\n\
+# TYPE motor_rcs_wal_errors_total counter\n\
+motor_rcs_wal_errors_total {}\n\
+# TYPE motor_rcs_wal_replayed_total counter\n\
+motor_rcs_wal_replayed_total {}\n\
+# TYPE motor_rcs_telemetry_flushed_total counter\n\
+motor_rcs_telemetry_flushed_total {}\n\
+# TYPE motor_rcs_telemetry_dropped_total counter\n\
+motor_rcs_telemetry_dropped_total {}\n\
+# TYPE motor_rcs_telemetry_flush_errors_total counter\n\
+motor_rcs_telemetry_flush_errors_total {}\n\
+# TYPE motor_rcs_client_callbacks_enqueued_total counter\n\
+motor_rcs_client_callbacks_enqueued_total {}\n\
+# TYPE motor_rcs_client_callbacks_delivered_total counter\n\
+motor_rcs_client_callbacks_delivered_total {}\n\
+# TYPE motor_rcs_client_callbacks_failed_total counter\n\
+motor_rcs_client_callbacks_failed_total {}\n\
+# TYPE motor_rcs_client_callbacks_dropped_total counter\n\
+motor_rcs_client_callbacks_dropped_total {}\n\
+# TYPE motor_rcs_callback_queue_p99_ms gauge\n\
+motor_rcs_callback_queue_p99_ms {:.3}\n\
+# TYPE motor_rcs_worker_inflight_min gauge\n\
+motor_rcs_worker_inflight_min {}\n\
+# TYPE motor_rcs_worker_inflight_max gauge\n\
+motor_rcs_worker_inflight_max {}\n\
+# TYPE motor_rcs_worker_inflight_total gauge\n\
+motor_rcs_worker_inflight_total {}\n\
+# TYPE motor_rcs_ready gauge\n\
+motor_rcs_ready {}\n\
+# TYPE motor_rcs_draining gauge\n\
+motor_rcs_draining {}\n\
+# TYPE motor_rcs_wal_replay_done gauge\n\
+motor_rcs_wal_replay_done {}\n\
+# TYPE motor_rcs_smpp_connected gauge\n\
+motor_rcs_smpp_connected {}\n\
+# TYPE motor_rcs_rss_mb gauge\n\
+motor_rcs_rss_mb {:.2}\n",
+        m.accepted.load(Ordering::Relaxed),
+        m.dispatched_rbm.load(Ordering::Relaxed),
+        m.delivered_rcs.load(Ordering::Relaxed),
+        m.read_rcs.load(Ordering::Relaxed),
+        m.inbound_mo.load(Ordering::Relaxed),
+        m.fallback_sms.load(Ordering::Relaxed),
+        m.sent_sms.load(Ordering::Relaxed),
+        m.delivered_sms.load(Ordering::Relaxed),
+        m.sms_failed.load(Ordering::Relaxed),
+        m.sms_multipart_segments.load(Ordering::Relaxed),
+        m.rbm_revokes_sent.load(Ordering::Relaxed),
+        m.neg_cap_cache_hits.load(Ordering::Relaxed),
+        m.late_rcs_discarded.load(Ordering::Relaxed),
+        m.hmac_invalid.load(Ordering::Relaxed),
+        m.oidc_auth_ok.load(Ordering::Relaxed),
+        m.oidc_auth_failed.load(Ordering::Relaxed),
+        m.rate_limited.load(Ordering::Relaxed),
+        m.tenant_inflight_limited.load(Ordering::Relaxed),
+        m.insufficient_credits.load(Ordering::Relaxed),
+        m.ring_full.load(Ordering::Relaxed),
+        m.wal_errors.load(Ordering::Relaxed),
+        m.wal_replayed.load(Ordering::Relaxed),
+        state.telemetry.flushed.load(Ordering::Relaxed),
+        state.telemetry.dropped.load(Ordering::Relaxed),
+        state.telemetry.flush_errors.load(Ordering::Relaxed),
+        state.callback_dispatcher.enqueued.load(Ordering::Relaxed),
+        state.callback_dispatcher.delivered.load(Ordering::Relaxed),
+        state.callback_dispatcher.failed.load(Ordering::Relaxed),
+        state.callback_dispatcher.dropped.load(Ordering::Relaxed),
+        cbq.p99_ms,
+        w_min,
+        w_max,
+        w_total,
+        ready as u8,
+        draining as u8,
+        wal_done as u8,
+        smpp_ok as u8,
+        read_rss_mb(),
+    )
 }
 
 #[inline]
@@ -308,9 +547,15 @@ fn parse_rich_send(
 
     let has_fallback_fields = v.get("fallback_channel").is_some()
         || v.get("fallback_body").is_some()
+        || v.get("fallback_text").is_some()
         || v.get("fallback_sms").is_some()
         || v.get("fallback_template_id").is_some()
         || v.get("enabled_fallback").is_some();
+
+    let transliterate_sms = v
+        .get("transliterate_sms")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
 
     let fallback_policy = if has_fallback_fields {
         let enabled_fallback = v
@@ -323,7 +568,8 @@ fn parse_rich_send(
             .map(parse_fallback_channel_str)
             .unwrap_or(FallbackChannel::Sms);
         let fallback_body = v
-            .get("fallback_body")
+            .get("fallback_text")
+            .or_else(|| v.get("fallback_body"))
             .or_else(|| v.get("fallback_sms"))
             .and_then(serde_json::Value::as_str)
             .map(ToOwned::to_owned);
@@ -412,6 +658,7 @@ fn parse_rich_send(
         agent_enabled_fallback,
         is_plain_text,
         text_len,
+        transliterate_sms,
     });
 
     Ok((msisdn, out_payload, meta, high_prio))
@@ -519,11 +766,46 @@ async fn handle_http(
                 .body(Full::new(Bytes::new()))
                 .unwrap())
         }
-        (&Method::GET, "/health") => Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY)),
-        (&Method::GET, "/metrics") => {
-            let cbq = state.metrics.callback_queue.snapshot();
+        (&Method::GET, "/health") | (&Method::GET, "/health/live") => {
+            Ok(static_response(StatusCode::OK, "text/plain", HEALTH_BODY))
+        }
+        (&Method::GET, "/health/ready") => {
+            let (ready, draining, wal_done, smpp_ok, oauth_ok) = is_ready(&state);
+            let status = if ready {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             let body = format!(
-                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"late_rcs_discarded":{},"hmac_invalid":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"fallback_whatsapp":{},"fallback_email":{},"rss_mb":{:.2}}}"#,
+                r#"{{"ready":{ready},"draining":{draining},"wal_replay_done":{wal_done},"smpp_connected":{smpp_ok},"oauth_ok":{oauth_ok}}}"#
+            );
+            Ok(cors_response(status, "application/json", Bytes::from(body)))
+        }
+        (&Method::GET, "/metrics/prometheus") => Ok(cors_response(
+            StatusCode::OK,
+            "text/plain; version=0.0.4; charset=utf-8",
+            Bytes::from(format_prometheus_metrics(&state)),
+        )),
+        (&Method::GET, "/metrics") => {
+            let wants_prom = req
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|a| {
+                    a.contains("text/plain") || a.contains("application/openmetrics-text")
+                });
+            if wants_prom {
+                return Ok(cors_response(
+                    StatusCode::OK,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                    Bytes::from(format_prometheus_metrics(&state)),
+                ));
+            }
+            let cbq = state.metrics.callback_queue.snapshot();
+            let (w_min, w_max, w_total) = worker_inflight_stats(&state.workers);
+            let (ready, draining, wal_done, smpp_ok, _) = is_ready(&state);
+            let body = format!(
+                r#"{{"accepted":{},"dispatched_rbm":{},"delivered_rcs":{},"read_rcs":{},"inbound_mo":{},"conversation_sessions_opened":{},"conversation_multi_turn":{},"conversation_active":{},"callback_queue_samples":{},"callback_queue_avg_ms":{:.3},"callback_queue_p50_ms":{:.3},"callback_queue_p95_ms":{:.3},"callback_queue_p99_ms":{:.3},"callback_queue_p999_ms":{:.3},"callback_queue_max_ms":{:.3},"fallback_sms":{},"sent_sms":{},"delivered_sms":{},"sms_failed":{},"sms_multipart_segments":{},"rbm_revokes_sent":{},"neg_cap_cache_hits":{},"late_rcs_discarded":{},"hmac_invalid":{},"oidc_auth_ok":{},"oidc_auth_failed":{},"dlq_enqueued":{},"failed":{},"duplicate_deliveries":{},"rbm_errors":{},"ring_full":{},"wal_errors":{},"duplicate_idempotency":{},"rate_limited":{},"tenant_inflight_limited":{},"insufficient_credits":{},"high_prio_processed":{},"wal_replayed":{},"clicks":{},"optout_blocked":{},"optout_auto":{},"billing_basic":{},"billing_single":{},"billing_sessions":{},"client_callbacks_enqueued":{},"client_callbacks_delivered":{},"client_callbacks_failed":{},"client_callbacks_dropped":{},"telemetry_flushed":{},"telemetry_dropped":{},"telemetry_flush_errors":{},"worker_inflight_min":{},"worker_inflight_max":{},"worker_inflight_total":{},"fallback_whatsapp":{},"fallback_email":{},"ready":{},"draining":{},"wal_replay_done":{},"smpp_connected":{},"rss_mb":{:.2}}}"#,
                 state.metrics.accepted.load(Ordering::Relaxed),
                 state.metrics.dispatched_rbm.load(Ordering::Relaxed),
                 state.metrics.delivered_rcs.load(Ordering::Relaxed),
@@ -542,8 +824,14 @@ async fn handle_http(
                 state.metrics.fallback_sms.load(Ordering::Relaxed),
                 state.metrics.sent_sms.load(Ordering::Relaxed),
                 state.metrics.delivered_sms.load(Ordering::Relaxed),
+                state.metrics.sms_failed.load(Ordering::Relaxed),
+                state.metrics.sms_multipart_segments.load(Ordering::Relaxed),
+                state.metrics.rbm_revokes_sent.load(Ordering::Relaxed),
+                state.metrics.neg_cap_cache_hits.load(Ordering::Relaxed),
                 state.metrics.late_rcs_discarded.load(Ordering::Relaxed),
                 state.metrics.hmac_invalid.load(Ordering::Relaxed),
+                state.metrics.oidc_auth_ok.load(Ordering::Relaxed),
+                state.metrics.oidc_auth_failed.load(Ordering::Relaxed),
                 state.metrics.dlq_enqueued.load(Ordering::Relaxed),
                 state.metrics.failed.load(Ordering::Relaxed),
                 state.metrics.duplicate_deliveries.load(Ordering::Relaxed),
@@ -552,6 +840,8 @@ async fn handle_http(
                 state.metrics.wal_errors.load(Ordering::Relaxed),
                 state.metrics.duplicate_idempotency.load(Ordering::Relaxed),
                 state.metrics.rate_limited.load(Ordering::Relaxed),
+                state.metrics.tenant_inflight_limited.load(Ordering::Relaxed),
+                state.metrics.insufficient_credits.load(Ordering::Relaxed),
                 state.metrics.high_prio_processed.load(Ordering::Relaxed),
                 state.metrics.wal_replayed.load(Ordering::Relaxed),
                 state.metrics.clicks.load(Ordering::Relaxed),
@@ -563,8 +853,19 @@ async fn handle_http(
                 state.callback_dispatcher.enqueued.load(Ordering::Relaxed),
                 state.callback_dispatcher.delivered.load(Ordering::Relaxed),
                 state.callback_dispatcher.failed.load(Ordering::Relaxed),
+                state.callback_dispatcher.dropped.load(Ordering::Relaxed),
+                state.telemetry.flushed.load(Ordering::Relaxed),
+                state.telemetry.dropped.load(Ordering::Relaxed),
+                state.telemetry.flush_errors.load(Ordering::Relaxed),
+                w_min,
+                w_max,
+                w_total,
                 state.fallback_dispatcher.fallback_whatsapp.load(Ordering::Relaxed),
                 state.fallback_dispatcher.fallback_email.load(Ordering::Relaxed),
+                ready,
+                draining,
+                wal_done,
+                smpp_ok,
                 read_rss_mb(),
             );
             Ok(cors_response(
@@ -749,6 +1050,13 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/demo/send") => {
+            if state.draining.load(Ordering::Acquire) {
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    DRAINING_BODY,
+                ));
+            }
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
                 Err(_) => {
@@ -785,6 +1093,7 @@ async fn handle_http(
                 msisdn: msisdn.clone(),
                 payload: body_bytes,
                 meta: None,
+                idem_hash: None,
                 wal_ack: tx,
             };
 
@@ -865,11 +1174,17 @@ async fn handle_http(
             }
         }
         (&Method::POST, "/v1/webhooks/rbm") => {
+            let sig_header_present = req.headers().contains_key("x-goog-signature");
             let sig_decoded = req
                 .headers()
                 .get("x-goog-signature")
                 .and_then(|v| v.to_str().ok())
                 .and_then(decode_hmac_signature_hex);
+            let auth_header_owned = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
 
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),
@@ -882,21 +1197,41 @@ async fn handle_http(
                 }
             };
 
-            let Some(sig_bytes) = sig_decoded else {
-                state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
-                return Ok(static_response(
-                    StatusCode::UNAUTHORIZED,
-                    "application/json",
-                    UNAUTHORIZED_BODY,
-                ));
-            };
-            if !verify_hmac_sha512_decoded(&state.hmac_template, &body_bytes, &sig_bytes) {
-                state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
-                return Ok(static_response(
-                    StatusCode::UNAUTHORIZED,
-                    "application/json",
-                    UNAUTHORIZED_BODY,
-                ));
+            let mut oidc_verified = false;
+            if let Some(ref verifier) = state.oidc_verifier {
+                match verifier.verify_bearer_header(auth_header_owned.as_deref()) {
+                    Ok(_) => {
+                        oidc_verified = true;
+                        state.metrics.oidc_auth_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        state.metrics.oidc_auth_failed.fetch_add(1, Ordering::Relaxed);
+                        return Ok(static_response(
+                            StatusCode::UNAUTHORIZED,
+                            "application/json",
+                            OIDC_UNAUTHORIZED_BODY,
+                        ));
+                    }
+                }
+            }
+
+            if !oidc_verified || sig_header_present {
+                let Some(sig_bytes) = sig_decoded else {
+                    state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::UNAUTHORIZED,
+                        "application/json",
+                        UNAUTHORIZED_BODY,
+                    ));
+                };
+                if !verify_hmac_sha512_decoded(&state.hmac_template, &body_bytes, &sig_bytes) {
+                    state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::UNAUTHORIZED,
+                        "application/json",
+                        UNAUTHORIZED_BODY,
+                    ));
+                }
             }
 
             let is_pubsub = pubsub::is_pubsub_envelope(&body_bytes);
@@ -1076,6 +1411,13 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/messages/batch") => {
+            if state.draining.load(Ordering::Acquire) {
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    DRAINING_BODY,
+                ));
+            }
             let authed_client = match check_auth(req.headers(), &state) {
                 Ok(c) => c,
                 Err(resp) => return Ok(resp),
@@ -1137,6 +1479,7 @@ async fn handle_http(
                         msisdn,
                         payload: out_payload,
                         meta: Some(meta),
+                        idem_hash: None,
                     });
                     total_msgs += 1;
                 } else {
@@ -1158,6 +1501,7 @@ async fn handle_http(
                         msisdn,
                         payload: body_bytes.slice_ref(line),
                         meta: None,
+                        idem_hash: None,
                     });
                     total_msgs += 1;
                 }
@@ -1171,12 +1515,49 @@ async fn handle_http(
                 ));
             }
 
+            let Some(_tenant_guard) = TenantInflightGuard::try_acquire(
+                &state.tenant_inflight,
+                default_account,
+                total_msgs as u64,
+                state.max_inflight_per_tenant,
+            ) else {
+                state
+                    .metrics
+                    .tenant_inflight_limited
+                    .fetch_add(total_msgs as u64, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    TENANT_INFLIGHT_BODY,
+                ));
+            };
+
+            if state.enforce_credit_lease {
+                if let Some(ref mgr) = state.credit_leases {
+                    if mgr
+                        .try_debit_with_refill(default_account, total_msgs as i64)
+                        .await
+                        == DebitOutcome::Denied
+                    {
+                        state
+                            .metrics
+                            .insufficient_credits
+                            .fetch_add(total_msgs as u64, Ordering::Relaxed);
+                        return Ok(static_response(
+                            StatusCode::PAYMENT_REQUIRED,
+                            "application/json",
+                            INSUFFICIENT_CREDITS_BODY,
+                        ));
+                    }
+                }
+            }
+
             let mut acks = Vec::with_capacity(num_workers);
             for (worker_idx, items) in per_worker.into_iter().enumerate() {
                 if items.is_empty() {
                     continue;
                 }
-                if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
+                if !worker_can_accept(&state, worker_idx, x_priority_high) {
                     state.metrics.ring_full.fetch_add(items.len() as u64, Ordering::Relaxed);
                     return Ok(static_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1230,6 +1611,13 @@ async fn handle_http(
             }
         }
         (&Method::POST, "/v1/messages") => {
+            if state.draining.load(Ordering::Acquire) {
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    DRAINING_BODY,
+                ));
+            }
             let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
             let t0 = if (seq & 63) == 0 {
                 Some(Instant::now())
@@ -1241,7 +1629,9 @@ async fn handle_http(
                 Err(resp) => return Ok(resp),
             };
             let x_priority_high = is_high_priority_header(req.headers());
+            let mut idem_hash: Option<u128> = None;
             if let Some(idem_key) = req.headers().get("idempotency-key") {
+                idem_hash = Some(RotatingIdempotencyFilter::hash_key(idem_key.as_bytes()));
                 if !state.idempotency.check_and_insert(idem_key.as_bytes()) {
                     state
                         .metrics
@@ -1266,12 +1656,20 @@ async fn handle_http(
                     .unwrap_or(b"default")
             };
             let default_account = resolved_client.as_deref().unwrap_or("default");
+            let tenant_tps = state
+                .oltp
+                .clients
+                .get(default_account)
+                .map(|c| c.rate_limit_tps.max(1) as f64)
+                .unwrap_or(state.rate_limit_tps);
+            let effective_tps = tenant_tps.min(state.rate_limit_tps);
+            let effective_burst = tenant_tps.min(state.rate_limit_burst);
             let allowed = LOCAL_LIMITER.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let limiter = opt.get_or_insert_with(|| {
                     ThreadLocalRateLimiter::new(state.rate_limit_burst, state.rate_limit_tps)
                 });
-                limiter.allow(client_id)
+                limiter.allow_with_rate(client_id, effective_burst, effective_tps)
             });
             if !allowed {
                 state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
@@ -1339,8 +1737,9 @@ async fn handle_http(
                 ));
             }
 
+            let is_high = x_priority_high || body_high_prio;
             let worker_idx = worker_id_for_msisdn(msisdn.as_bytes(), state.workers.len());
-            if state.workers[worker_idx].inflight() >= state.max_inflight_per_worker {
+            if !worker_can_accept(&state, worker_idx, is_high) {
                 state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
                 return Ok(static_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1348,16 +1747,48 @@ async fn handle_http(
                     OVERLOADED_BODY,
                 ));
             }
+            let Some(_tenant_guard) = TenantInflightGuard::try_acquire(
+                &state.tenant_inflight,
+                default_account,
+                1,
+                state.max_inflight_per_tenant,
+            ) else {
+                state
+                    .metrics
+                    .tenant_inflight_limited
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    TENANT_INFLIGHT_BODY,
+                ));
+            };
+            if state.enforce_credit_lease {
+                if let Some(ref mgr) = state.credit_leases {
+                    if mgr.try_debit_with_refill(default_account, 1).await == DebitOutcome::Denied {
+                        state
+                            .metrics
+                            .insufficient_credits
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(static_response(
+                            StatusCode::PAYMENT_REQUIRED,
+                            "application/json",
+                            INSUFFICIENT_CREDITS_BODY,
+                        ));
+                    }
+                }
+            }
             let (tx, rx) = oneshot::channel();
             let cmd = WorkerCommand::SendMessage {
                 msg_id,
                 msisdn,
                 payload: out_payload,
                 meta,
+                idem_hash,
                 wal_ack: tx,
             };
 
-            let enqueue_res = if x_priority_high || body_high_prio {
+            let enqueue_res = if is_high {
                 state.workers[worker_idx].try_enqueue_high(cmd)
             } else {
                 state.workers[worker_idx].try_enqueue(cmd)
@@ -1401,6 +1832,105 @@ async fn handle_http(
 }
 
 /// Runs the HTTP/2 + HTTP/1.1 + WebSocket server until `shutdown` resolves.
+/// When `drain_duration` is non-zero, performs asymmetric graceful shutdown:
+/// immediately marks `state.draining = true` (returning `503` on ingest and
+/// `/health/ready`) while continuing to serve `POST /v1/webhooks/rbm` until
+/// all in-flight worker messages finish or `drain_duration` elapses.
+pub async fn serve_until_asymmetric<F>(
+    listener: TcpListener,
+    state: Arc<EngineState>,
+    shutdown: F,
+    drain_duration: Duration,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut drain_poll = tokio::time::interval(Duration::from_millis(100));
+    drain_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if let Some(deadline) = drain_deadline {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    tracing::info!("shutdown drain deadline elapsed; closing HTTP edge server");
+                    break;
+                }
+                _ = drain_poll.tick() => {
+                    let (_, _, total) = worker_inflight_stats(&state.workers);
+                    if total == 0 {
+                        tracing::info!("all in-flight messages drained; closing HTTP edge server");
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (stream, _peer) = accepted?;
+                    let _ = stream.set_nodelay(true);
+                    let io = TokioIo::new(stream);
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let mut builder = auto::Builder::new(TokioExecutor::new());
+                        builder
+                            .http2()
+                            .max_concurrent_streams(4096)
+                            .initial_stream_window_size(1024 * 1024)
+                            .initial_connection_window_size(8 * 1024 * 1024);
+                        let svc = service_fn(move |req| handle_http(req, Arc::clone(&st)));
+                        let _ = builder.serve_connection_with_upgrades(io, svc).await;
+                    });
+                }
+            }
+        } else {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    state.draining.store(true, Ordering::Release);
+                    if drain_duration.is_zero() {
+                        tracing::info!("HTTP edge server received shutdown signal; stopping accept loop");
+                        break;
+                    }
+                    let (_, _, total) = worker_inflight_stats(&state.workers);
+                    if total == 0 {
+                        tracing::info!("HTTP edge server draining: 0 in-flight, exiting immediately");
+                        break;
+                    }
+                    tracing::info!(
+                        drain_secs = drain_duration.as_secs(),
+                        inflight = total,
+                        "asymmetric graceful shutdown started: ingest 503, webhooks open"
+                    );
+                    drain_deadline = Some(tokio::time::Instant::now() + drain_duration);
+                }
+                accepted = listener.accept() => {
+                    let (stream, _peer) = accepted?;
+                    let _ = stream.set_nodelay(true);
+                    let io = TokioIo::new(stream);
+                    let st = Arc::clone(&state);
+
+                    tokio::spawn(async move {
+                        let mut builder = auto::Builder::new(TokioExecutor::new());
+                        builder
+                            .http2()
+                            .max_concurrent_streams(4096)
+                            .initial_stream_window_size(1024 * 1024)
+                            .initial_connection_window_size(8 * 1024 * 1024);
+
+                        let svc = service_fn(move |req| handle_http(req, Arc::clone(&st)));
+                        if let Err(err) = builder
+                            .serve_connection_with_upgrades(io, svc)
+                            .await
+                        {
+                            tracing::debug!(error = %err, "engine HTTP connection closed");
+                        }
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the HTTP/2 + HTTP/1.1 + WebSocket server until `shutdown` resolves.
 pub async fn serve_until<F>(
     listener: TcpListener,
     state: Arc<EngineState>,
@@ -1409,39 +1939,7 @@ pub async fn serve_until<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                tracing::info!("HTTP edge server received shutdown signal; stopping accept loop");
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, _peer) = accepted?;
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let state = Arc::clone(&state);
-
-                tokio::spawn(async move {
-                    let mut builder = auto::Builder::new(TokioExecutor::new());
-                    builder
-                        .http2()
-                        .max_concurrent_streams(4096)
-                        .initial_stream_window_size(1024 * 1024)
-                        .initial_connection_window_size(8 * 1024 * 1024);
-
-                    let svc = service_fn(move |req| handle_http(req, Arc::clone(&state)));
-                    if let Err(err) = builder
-                        .serve_connection_with_upgrades(io, svc)
-                        .await
-                    {
-                        tracing::debug!(error = %err, "engine HTTP connection closed");
-                    }
-                });
-            }
-        }
-    }
-    Ok(())
+    serve_until_asymmetric(listener, state, shutdown, Duration::ZERO).await
 }
 
 /// Runs the HTTP/2 + HTTP/1.1 + WebSocket server on an already-bound [`TcpListener`].
@@ -1519,6 +2017,12 @@ mod tests {
                 fallback_dispatcher: None,
                 billing: None,
                 wal_replay: false,
+                capability_cache: None,
+                idempotency: None,
+                server_ready: None,
+                wal_replay_remaining: None,
+                smpp_connected: None,
+                tenant_inflight: None,
             },
             Arc::clone(&metrics),
         )

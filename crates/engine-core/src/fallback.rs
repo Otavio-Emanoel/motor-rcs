@@ -9,7 +9,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::callback_dispatcher::post_json_http1;
+use crate::callback_dispatcher::post_json_http1_with_policy;
 
 const FALLBACK_QUEUE_CAPACITY: usize = 16_384;
 
@@ -97,6 +97,7 @@ struct FallbackHttpJob {
 pub struct MultichannelFallbackDispatcher {
     pub whatsapp_url: Option<String>,
     pub email_url: Option<String>,
+    allow_private_ips: bool,
     tx: Option<mpsc::Sender<FallbackHttpJob>>,
     pub fallback_sms: AtomicU64,
     pub fallback_whatsapp: AtomicU64,
@@ -106,11 +107,18 @@ pub struct MultichannelFallbackDispatcher {
 
 impl MultichannelFallbackDispatcher {
     /// Creates a dispatcher with optional HTTP endpoints for secondary channels.
-    ///
-    /// When an endpoint URL is `None`, dispatches record counters in mock mode.
-    /// When a URL is `Some` and a Tokio runtime is active, a bounded background
-    /// sender task is spawned automatically.
+    /// Defaults to `allow_private_ips = true` for backward compatibility with local tests;
+    /// production entrypoints should use [`Self::new_with_policy`].
     pub fn new(whatsapp_url: Option<String>, email_url: Option<String>) -> Arc<Self> {
+        Self::new_with_policy(whatsapp_url, email_url, true)
+    }
+
+    /// Creates a dispatcher with explicit SSRF policy for secondary-channel HTTP calls.
+    pub fn new_with_policy(
+        whatsapp_url: Option<String>,
+        email_url: Option<String>,
+        allow_private_ips: bool,
+    ) -> Arc<Self> {
         let needs_http = whatsapp_url.is_some() || email_url.is_some();
         let (tx, maybe_rx) = if needs_http && tokio::runtime::Handle::try_current().is_ok() {
             let (tx, rx) = mpsc::channel(FALLBACK_QUEUE_CAPACITY);
@@ -122,6 +130,7 @@ impl MultichannelFallbackDispatcher {
         let dispatcher = Arc::new(Self {
             whatsapp_url,
             email_url,
+            allow_private_ips,
             tx,
             fallback_sms: AtomicU64::new(0),
             fallback_whatsapp: AtomicU64::new(0),
@@ -132,11 +141,17 @@ impl MultichannelFallbackDispatcher {
         if let Some(rx) = maybe_rx {
             let weak = Arc::downgrade(&dispatcher);
             tokio::spawn(async move {
-                run_http_worker(rx, weak).await;
+                run_http_worker(rx, weak, allow_private_ips).await;
             });
         }
 
         dispatcher
+    }
+
+    /// Returns whether private/loopback webhook destinations are permitted.
+    #[inline]
+    pub fn allow_private_ips(&self) -> bool {
+        self.allow_private_ips
     }
 
     /// Increments the SMS fallback counter.
@@ -227,13 +242,22 @@ impl MultichannelFallbackDispatcher {
 async fn run_http_worker(
     mut rx: mpsc::Receiver<FallbackHttpJob>,
     weak: Weak<MultichannelFallbackDispatcher>,
+    allow_private_ips: bool,
 ) {
     let empty_headers = HashMap::new();
     while let Some(job) = rx.recv().await {
         if weak.strong_count() == 0 {
             break;
         }
-        match post_json_http1(&job.url, &empty_headers, job.payload).await {
+        match post_json_http1_with_policy(
+            &job.url,
+            &empty_headers,
+            job.payload,
+            None,
+            allow_private_ips,
+        )
+        .await
+        {
             Ok(status) if status.is_success() => {}
             Ok(status) => {
                 tracing::debug!(

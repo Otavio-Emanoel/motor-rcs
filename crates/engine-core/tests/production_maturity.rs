@@ -155,6 +155,7 @@ async fn auth_rich_payload_pubsub_optout_and_client_callback_end_to_end() {
                 max_batch_records: 16,
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: false,
+                ..Default::default()
             },
             rbm_addr,
             rbm_pool_size: 2,
@@ -167,6 +168,12 @@ async fn auth_rich_payload_pubsub_optout_and_client_callback_end_to_end() {
             fallback_dispatcher: Some(Arc::clone(&fb_disp)),
             billing: Some(Arc::clone(&billing)),
             wal_replay: false,
+            capability_cache: None,
+            idempotency: None,
+            server_ready: None,
+            wal_replay_remaining: None,
+            smpp_connected: None,
+            tenant_inflight: None,
         },
         Arc::clone(&metrics),
     )
@@ -382,6 +389,7 @@ async fn wal_replay_recovers_unfinished_messages_on_worker_boot() {
                 max_batch_records: 16,
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -414,6 +422,7 @@ async fn wal_replay_recovers_unfinished_messages_on_worker_boot() {
                 max_batch_records: 16,
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: false,
+                ..Default::default()
             },
             rbm_addr,
             rbm_pool_size: 1,
@@ -426,6 +435,12 @@ async fn wal_replay_recovers_unfinished_messages_on_worker_boot() {
             fallback_dispatcher: None,
             billing: None,
             wal_replay: true,
+            capability_cache: None,
+            idempotency: None,
+            server_ready: None,
+            wal_replay_remaining: None,
+            smpp_connected: None,
+            tenant_inflight: None,
         },
         Arc::clone(&metrics),
     )

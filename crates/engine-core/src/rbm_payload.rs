@@ -73,6 +73,12 @@ pub struct CanonicalMessage {
     pub carousel: Option<CarouselSpec>,
     #[serde(default)]
     pub suggestions: Option<Vec<SuggestionSpec>>,
+    #[serde(default)]
+    pub ttl: Option<String>,
+    #[serde(default)]
+    pub fallback_text: Option<String>,
+    #[serde(default)]
+    pub transliterate_sms: Option<bool>,
 }
 
 /// Media attachment specification.
@@ -346,7 +352,11 @@ pub fn translate_to_rbm(
         }
     }
 
-    Ok(json!({ "contentMessage": Value::Object(content) }))
+    if let Some(ttl) = canonical.ttl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Ok(json!({ "contentMessage": Value::Object(content), "ttl": ttl }))
+    } else {
+        Ok(json!({ "contentMessage": Value::Object(content) }))
+    }
 }
 
 fn validate_max_chars(

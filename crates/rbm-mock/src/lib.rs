@@ -95,6 +95,7 @@ pub struct MockState {
     pub accepted_requests: AtomicU64,
     pub injected_errors: AtomicU64,
     pub webhooks_sent: AtomicU64,
+    pub revoked_messages: AtomicU64,
     pub numbers: RwLock<HashMap<String, NumberCapability>>,
     has_custom_numbers: AtomicBool,
     pub chaos: RwLock<Arc<ChaosConfig>>,
@@ -117,6 +118,7 @@ impl MockState {
             accepted_requests: AtomicU64::new(0),
             injected_errors: AtomicU64::new(0),
             webhooks_sent: AtomicU64::new(0),
+            revoked_messages: AtomicU64::new(0),
             numbers: RwLock::new(HashMap::new()),
             has_custom_numbers: AtomicBool::new(false),
             chaos: RwLock::new(Arc::new(chaos)),
@@ -370,10 +372,11 @@ async fn handle_request(
             .unwrap()),
         (&Method::GET, "/metrics") => {
             let body = format!(
-                r#"{{"accepted_requests":{},"injected_errors":{},"webhooks_sent":{}}}"#,
+                r#"{{"accepted_requests":{},"injected_errors":{},"webhooks_sent":{},"revoked_messages":{}}}"#,
                 state.accepted_requests.load(Ordering::Relaxed),
                 state.injected_errors.load(Ordering::Relaxed),
                 state.webhooks_sent.load(Ordering::Relaxed),
+                state.revoked_messages.load(Ordering::Relaxed),
             );
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -467,12 +470,27 @@ async fn handle_request(
                 .body(Full::new(Bytes::from(resp_body)))
                 .unwrap())
         }
+        (&Method::DELETE, path) if path.contains("/agentMessages/") => {
+            state.revoked_messages.fetch_add(1, Ordering::Relaxed);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"status":"REVOKED"}"#)))
+                .unwrap())
+        }
         (&Method::POST, _) => {
-            let header_msg_id = req
-                .headers()
-                .get("x-message-id")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
+            let query_msg_id = req.uri().query().and_then(|q| {
+                q.split('&').find_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    (k == "messageId" && !v.is_empty()).then(|| v.to_string())
+                })
+            });
+            let header_msg_id = query_msg_id.or_else(|| {
+                req.headers()
+                    .get("x-message-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            });
 
             let body_bytes = match req.into_body().collect().await {
                 Ok(c) => c.to_bytes(),

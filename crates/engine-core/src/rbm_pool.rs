@@ -51,8 +51,8 @@ impl RbmClientPool {
         }
     }
 
-    /// Dispatches a message payload over a persistent HTTP/2 connection (zero mutex lock).
-    pub async fn dispatch(&self, msg_id: &str, payload: Bytes) -> anyhow::Result<RbmOutcome> {
+    /// Acquires (or reconnects) the next persistent HTTP/2 sender slot.
+    async fn next_sender(&self) -> anyhow::Result<SendRequest<Full<Bytes>>> {
         let cur = self.next_idx.get();
         self.next_idx.set(cur.wrapping_add(1));
         let idx = cur % self.conns.len();
@@ -81,12 +81,32 @@ impl RbmClientPool {
             sender.ready().await?;
         }
 
-        let req = Request::builder()
+        Ok(sender)
+    }
+
+    /// Dispatches a message payload over a persistent HTTP/2 connection (zero mutex lock).
+    ///
+    /// Includes `?messageId={msg_id}` on the query string so upstream RBM deduplicates
+    /// crash-replayed messages, plus optional `x-rbm-ttl` aligned to the fallback timeout.
+    pub async fn dispatch(
+        &self,
+        msg_id: &str,
+        msisdn: &str,
+        payload: Bytes,
+        ttl_secs: Option<u64>,
+    ) -> anyhow::Result<RbmOutcome> {
+        let mut sender = self.next_sender().await?;
+        let uri = format!("/v1/phones/{msisdn}/agentMessages?messageId={msg_id}");
+
+        let mut builder = Request::builder()
             .method(Method::POST)
-            .uri("/v1/phones/mock/agentMessages")
+            .uri(&uri)
             .header("content-type", "application/json")
-            .header("x-message-id", msg_id)
-            .body(Full::new(payload))?;
+            .header("x-message-id", msg_id);
+        if let Some(secs) = ttl_secs.filter(|&s| s > 0) {
+            builder = builder.header("x-rbm-ttl", format!("{secs}s"));
+        }
+        let req = builder.body(Full::new(payload))?;
 
         let resp = sender.send_request(req).await?;
         let status = resp.status();
@@ -105,6 +125,32 @@ impl RbmClientPool {
         } else {
             Ok(RbmOutcome::RetryableError(status.as_u16()))
         }
+    }
+
+    /// Attempts to revoke an undelivered RBM message (`DELETE .../agentMessages/{msg_id}`)
+    /// before triggering SMS fallback so the handset does not receive both channels.
+    pub async fn revoke(&self, msisdn: &str, msg_id: &str) -> anyhow::Result<bool> {
+        let fut = async {
+            let mut sender = self.next_sender().await?;
+            let uri = format!("/v1/phones/{msisdn}/agentMessages/{msg_id}");
+            let req = Request::builder()
+                .method(Method::DELETE)
+                .uri(&uri)
+                .header("x-message-id", msg_id)
+                .body(Full::new(Bytes::new()))?;
+            let resp = sender.send_request(req).await?;
+            let ok = resp.status().is_success();
+            let mut body = resp.into_body();
+            while let Some(frame) = body.frame().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+            Ok::<bool, anyhow::Error>(ok)
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(250), fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("RBM revoke timed out"))?
     }
 }
 

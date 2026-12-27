@@ -1,19 +1,25 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use engine_core::billing::BillingTracker;
 use engine_core::callback_dispatcher::ClientCallbackDispatcher;
+use engine_core::capability_cache::{NegativeCapabilityCache, DEFAULT_NEG_CAP_MAX_ENTRIES};
+use engine_core::credit_lease::{CreditLeaseManager, InMemoryCreditRefiller, PostgresCreditRefiller};
 use engine_core::demo::DemoEventBus;
 use engine_core::fallback::MultichannelFallbackDispatcher;
+use engine_core::idempotency::RotatingIdempotencyFilter;
 use engine_core::oauth::OAuthTokenManager;
+use engine_core::oidc::{OidcConfig, OidcVerifier};
 use engine_core::oltp::OltpCache;
 use engine_core::phone::OptOutRegistry;
 use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
-use engine_core::{bind_listener, serve_until, EngineState};
+use engine_core::{bind_listener, serve_until_asymmetric, EngineState};
+use tokio::sync::Notify;
 use tracing_subscriber::EnvFilter;
 use wal::WalConfig;
 
@@ -80,6 +86,39 @@ struct Args {
 
     #[arg(long, default_value_t = 8)]
     callback_workers: usize,
+
+    #[arg(long, default_value_t = false)]
+    enforce_credit_lease: bool,
+
+    #[arg(long, default_value_t = 500)]
+    credit_lease_block: i64,
+
+    #[arg(long, default_value_t = 16_384)]
+    max_inflight_per_tenant: u64,
+
+    #[arg(long, default_value_t = false)]
+    allow_private_webhooks: bool,
+
+    #[arg(long)]
+    callback_signing_secret: Option<String>,
+
+    #[arg(long)]
+    pubsub_oidc_audience: Option<String>,
+
+    #[arg(long)]
+    pubsub_jwks_json: Option<String>,
+
+    #[arg(long, default_value_t = 0)]
+    wal_prealloc_mb: u64,
+
+    #[arg(long, default_value_t = 0)]
+    wal_max_segment_mb: u64,
+
+    #[arg(long, default_value_t = 10)]
+    shutdown_drain_secs: u64,
+
+    #[arg(long, default_value_t = 86_400)]
+    neg_cap_ttl_secs: u64,
 }
 
 async fn shutdown_signal() {
@@ -156,12 +195,44 @@ async fn main() -> anyhow::Result<()> {
     let demo_bus = DemoEventBus::new();
     let optouts = Arc::new(OptOutRegistry::new());
     let billing = Arc::new(BillingTracker::new());
-    let callback_dispatcher = ClientCallbackDispatcher::start(args.callback_workers);
-    let fallback_dispatcher = MultichannelFallbackDispatcher::new(
+    let idempotency = Arc::new(RotatingIdempotencyFilter::new(
+        500_000,
+        0.001,
+        Duration::from_secs(300),
+    ));
+    let capability_cache = Arc::new(NegativeCapabilityCache::new(
+        args.neg_cap_ttl_secs.saturating_mul(1000),
+        DEFAULT_NEG_CAP_MAX_ENTRIES,
+    ));
+    let callback_dispatcher = ClientCallbackDispatcher::start_with_config(
+        args.callback_workers,
+        args.callback_signing_secret.clone().map(String::into_bytes),
+        args.allow_private_webhooks,
+    );
+    let fallback_dispatcher = MultichannelFallbackDispatcher::new_with_policy(
         args.fallback_whatsapp_url.clone(),
         args.fallback_email_url.clone(),
+        args.allow_private_webhooks,
     );
     let oauth = Arc::new(OAuthTokenManager::from_env());
+    let oidc_verifier = if let Some(ref aud) = args.pubsub_oidc_audience {
+        let verifier = OidcVerifier::new(OidcConfig::for_google(aud.clone()));
+        if let Some(ref jwks) = args.pubsub_jwks_json {
+            let loaded = verifier.load_jwks_json(jwks)?;
+            tracing::info!(audience = %aud, keys = loaded, "loaded Cloud Pub/Sub OIDC JWKS");
+        } else {
+            tracing::warn!(audience = %aud, "pubsub_oidc_audience set without pubsub_jwks_json");
+        }
+        Some(Arc::new(verifier))
+    } else {
+        None
+    };
+
+    let server_ready = Arc::new(Notify::new());
+    let wal_replay_remaining = Arc::new(AtomicU64::new(num_workers as u64));
+    let smpp_required = smpp_addr.is_some();
+    let smpp_connected = Arc::new(AtomicBool::new(!smpp_required));
+    let tenant_inflight = Arc::new(dashmap::DashMap::new());
 
     let metrics = Arc::new(EngineMetrics::default());
     let workers = spawn_workers(
@@ -174,23 +245,33 @@ async fn main() -> anyhow::Result<()> {
                 max_batch_records: 4000,
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: args.wal_sync,
+                preallocate_bytes: args.wal_prealloc_mb.saturating_mul(1024 * 1024),
+                max_segment_bytes: args.wal_max_segment_mb.saturating_mul(1024 * 1024),
             },
             rbm_addr,
             rbm_pool_size: args.rbm_pool_size,
             smpp_addr,
             rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
-            telemetry: Some(telemetry),
+            telemetry: Some(Arc::clone(&telemetry)),
             demo_bus: Some(demo_bus.clone()),
             optouts: Some(Arc::clone(&optouts)),
             callback_dispatcher: Some(Arc::clone(&callback_dispatcher)),
             fallback_dispatcher: Some(Arc::clone(&fallback_dispatcher)),
             billing: Some(Arc::clone(&billing)),
             wal_replay: args.wal_replay,
+            capability_cache: Some(Arc::clone(&capability_cache)),
+            idempotency: Some(Arc::clone(&idempotency)),
+            server_ready: Some(Arc::clone(&server_ready)),
+            wal_replay_remaining: Some(Arc::clone(&wal_replay_remaining)),
+            smpp_connected: Some(Arc::clone(&smpp_connected)),
+            tenant_inflight: Some(Arc::clone(&tenant_inflight)),
         },
         Arc::clone(&metrics),
     )?;
 
     let (listener, local) = bind_listener(args.bind).await?;
+    // Release replayed WAL dispatches only after the webhook port is open.
+    server_ready.notify_waiters();
     tracing::info!(
         addr = %local,
         rbm_addr = %args.rbm_addr,
@@ -200,11 +281,15 @@ async fn main() -> anyhow::Result<()> {
         require_auth = args.require_auth,
         wal_replay = args.wal_replay,
         max_inflight = args.max_inflight,
+        max_inflight_per_tenant = args.max_inflight_per_tenant,
+        allow_private_webhooks = args.allow_private_webhooks,
+        enforce_credit_lease = args.enforce_credit_lease,
+        shutdown_drain_secs = args.shutdown_drain_secs,
         oauth_configured = oauth.has_credentials_configured(),
         "engine-core HTTP/2 server listening"
     );
 
-    let oltp = if let Some(ref db_url) = args.database_url {
+    let (oltp, credit_leases) = if let Some(ref db_url) = args.database_url {
         let (cache, pool) = OltpCache::connect_and_load(db_url).await?;
         tracing::info!(
             clients = cache.clients.len(),
@@ -212,10 +297,21 @@ async fn main() -> anyhow::Result<()> {
             campaigns = cache.campaigns.len(),
             "loaded OLTP cache from PostgreSQL 16"
         );
+        let leases = args.enforce_credit_lease.then(|| {
+            CreditLeaseManager::new(PostgresCreditRefiller::new(pool.clone()), args.credit_lease_block)
+        });
         OltpCache::spawn_refresh_loop(Arc::clone(&cache), pool, Duration::from_secs(10));
-        cache
+        (cache, leases)
     } else {
-        OltpCache::with_defaults()
+        let cache = OltpCache::with_defaults();
+        let leases = args.enforce_credit_lease.then(|| {
+            let store = InMemoryCreditRefiller::new();
+            for entry in cache.balances.iter() {
+                store.set_balance(entry.key(), *entry.value());
+            }
+            CreditLeaseManager::new(store, args.credit_lease_block)
+        });
+        (cache, leases)
     };
 
     let mut state = EngineState::with_config(
@@ -229,16 +325,33 @@ async fn main() -> anyhow::Result<()> {
         args.clickhouse_user,
         args.clickhouse_password,
     );
+    state.idempotency = idempotency;
     state.require_auth = args.require_auth;
     state.max_inflight_per_worker = args.max_inflight;
+    state.max_inflight_per_tenant = args.max_inflight_per_tenant;
+    state.tenant_inflight = tenant_inflight;
     state.optouts = optouts;
     state.billing = billing;
+    state.credit_leases = credit_leases;
+    state.enforce_credit_lease = args.enforce_credit_lease;
     state.callback_dispatcher = callback_dispatcher;
     state.fallback_dispatcher = fallback_dispatcher;
     state.oauth = oauth;
+    state.oidc_verifier = oidc_verifier;
+    state.capability_cache = capability_cache;
+    state.telemetry = telemetry;
+    state.wal_replay_remaining = wal_replay_remaining;
+    state.smpp_required = smpp_required;
+    state.smpp_connected = smpp_connected;
     let state = Arc::new(state);
 
-    serve_until(listener, Arc::clone(&state), shutdown_signal()).await?;
+    serve_until_asymmetric(
+        listener,
+        Arc::clone(&state),
+        shutdown_signal(),
+        Duration::from_secs(args.shutdown_drain_secs),
+    )
+    .await?;
 
     tracing::info!("shutting down pinned workers and flushing WAL shards");
     for w in &state.workers {
