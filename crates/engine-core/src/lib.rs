@@ -34,14 +34,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::SinkExt;
 use hdrhistogram::Histogram;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -85,8 +85,16 @@ static INSUFFICIENT_CREDITS_BODY: &[u8] = br#"{"error":"insufficient_credits"}"#
 static OVERLOADED_BODY: &[u8] = br#"{"error":"ring_buffer_full"}"#;
 static DRAINING_BODY: &[u8] = br#"{"error":"server_draining"}"#;
 static WAL_ERR_BODY: &[u8] = br#"{"error":"wal_persistence_error"}"#;
+static PAYLOAD_TOO_LARGE_BODY: &[u8] = br#"{"error":"payload_too_large"}"#;
+static REQUEST_TIMEOUT_BODY: &[u8] = br#"{"error":"request_timeout"}"#;
 static NOT_FOUND_BODY: &[u8] = br#"{"error":"not_found"}"#;
 static HEALTH_BODY: &[u8] = b"ok";
+
+pub const MAX_SINGLE_MSG_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_BATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BATCH_LINES: usize = 1_000;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 thread_local! {
     static LOCAL_LIMITER: RefCell<Option<ThreadLocalRateLimiter>> = const { RefCell::new(None) };
@@ -113,6 +121,11 @@ pub struct EngineState {
     pub hmac_template: hmac::Hmac<sha2::Sha512>,
     pub next_msg_seq: AtomicU64,
     pub require_auth: bool,
+    pub enable_demo_endpoints: bool,
+    pub max_connections: usize,
+    pub edge_threads: usize,
+    pub cors_origin: Option<String>,
+    pub webhook_dedup: Arc<RotatingIdempotencyFilter>,
     pub optouts: Arc<OptOutRegistry>,
     pub billing: Arc<BillingTracker>,
     pub credit_leases: Option<Arc<CreditLeaseManager>>,
@@ -188,6 +201,15 @@ impl EngineState {
             hmac_secret: hmac_secret.into_bytes(),
             next_msg_seq: AtomicU64::new(1),
             require_auth: false,
+            enable_demo_endpoints: true,
+            max_connections: 2_048,
+            edge_threads: 2,
+            cors_origin: Some("*".to_string()),
+            webhook_dedup: Arc::new(RotatingIdempotencyFilter::new(
+                200_000,
+                0.001,
+                Duration::from_secs(300),
+            )),
             optouts: Arc::new(OptOutRegistry::new()),
             billing: Arc::new(BillingTracker::new()),
             credit_leases: None,
@@ -207,19 +229,30 @@ impl EngineState {
     }
 }
 
+fn cors_response_with_origin(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+    origin: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let mut b = Response::builder()
+        .status(status)
+        .header("content-type", content_type);
+    if let Some(orig) = origin {
+        b = b
+            .header("access-control-allow-origin", orig)
+            .header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
+            .header("access-control-allow-headers", "content-type, authorization, x-api-key, idempotency-key, x-priority");
+    }
+    b.body(Full::new(body)).unwrap()
+}
+
 fn cors_response(
     status: StatusCode,
     content_type: &'static str,
     body: Bytes,
 ) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS")
-        .header("access-control-allow-headers", "*")
-        .body(Full::new(body))
-        .unwrap()
+    cors_response_with_origin(status, content_type, body, Some("*"))
 }
 
 fn static_response(
@@ -228,6 +261,75 @@ fn static_response(
     body: &'static [u8],
 ) -> Response<Full<Bytes>> {
     cors_response(status, content_type, Bytes::from_static(body))
+}
+
+async fn collect_body_limited(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<Bytes, Response<Full<Bytes>>> {
+    if let Some(cl) = req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if cl > max_bytes as u64 {
+            return Err(static_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "application/json",
+                PAYLOAD_TOO_LARGE_BODY,
+            ));
+        }
+    }
+    let limited = Limited::new(req.into_body(), max_bytes);
+    match tokio::time::timeout(BODY_READ_TIMEOUT, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(err)) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                Err(static_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "application/json",
+                    PAYLOAD_TOO_LARGE_BODY,
+                ))
+            } else {
+                Err(static_response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    BAD_REQUEST_BODY,
+                ))
+            }
+        }
+        Err(_) => Err(static_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "application/json",
+            REQUEST_TIMEOUT_BODY,
+        )),
+    }
+}
+
+fn check_ws_auth(req: &Request<Incoming>, state: &EngineState) -> Result<(), Response<Full<Bytes>>> {
+    if !state.require_auth {
+        return Ok(());
+    }
+    if check_auth(req.headers(), state).is_ok() {
+        return Ok(());
+    }
+    if let Some(query) = req.uri().query() {
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                if k == "api_key"
+                    && state.oltp.authenticate_request(Some(v), None).is_some()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(static_response(
+        StatusCode::UNAUTHORIZED,
+        "application/json",
+        AUTH_REQUIRED_BODY,
+    ))
 }
 
 fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
@@ -726,11 +828,19 @@ async fn handle_http(
     state: Arc<EngineState>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     if req.method() == Method::OPTIONS {
-        return Ok(cors_response(StatusCode::NO_CONTENT, "text/plain", Bytes::new()));
+        return Ok(cors_response_with_origin(
+            StatusCode::NO_CONTENT,
+            "text/plain",
+            Bytes::new(),
+            state.cors_origin.as_deref(),
+        ));
     }
 
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/ws") => {
+            if let Err(resp) = check_ws_auth(&req, &state) {
+                return Ok(resp);
+            }
             let ws_key = req
                 .headers()
                 .get("sec-websocket-key")
@@ -899,16 +1009,11 @@ async fn handle_http(
             if let Err(resp) = check_auth(req.headers(), &state) {
                 return Ok(resp);
             }
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
                 return Ok(static_response(
                     StatusCode::BAD_REQUEST,
@@ -943,16 +1048,11 @@ async fn handle_http(
             if let Err(resp) = check_auth(req.headers(), &state) {
                 return Ok(resp);
             }
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
                 return Ok(static_response(
                     StatusCode::BAD_REQUEST,
@@ -1033,6 +1133,9 @@ async fn handle_http(
             ))
         }
         (&Method::GET, "/v1/analytics/history") => {
+            if let Err(resp) = check_auth(req.headers(), &state) {
+                return Ok(resp);
+            }
             let json = match state.clickhouse_addr.clone() {
                 Some(addr) => {
                     let user = state.clickhouse_user.clone();
@@ -1050,6 +1153,13 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/demo/send") => {
+            if !state.enable_demo_endpoints {
+                return Ok(static_response(
+                    StatusCode::NOT_FOUND,
+                    "application/json",
+                    NOT_FOUND_BODY,
+                ));
+            }
             if state.draining.load(Ordering::Acquire) {
                 return Ok(static_response(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1057,16 +1167,11 @@ async fn handle_http(
                     DRAINING_BODY,
                 ));
             }
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
             let Some(msisdn_bytes) = extract_msisdn(&body_bytes) else {
                 return Ok(static_response(
                     StatusCode::BAD_REQUEST,
@@ -1120,10 +1225,18 @@ async fn handle_http(
             }
         }
         (&Method::POST, "/v1/demo/read") => {
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => Bytes::new(),
-            };
+            if !state.enable_demo_endpoints {
+                return Ok(static_response(
+                    StatusCode::NOT_FOUND,
+                    "application/json",
+                    NOT_FOUND_BODY,
+                ));
+            }
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
             let Some(msisdn_bytes) = extract_msisdn(&body_bytes) else {
                 return Ok(static_response(
                     StatusCode::BAD_REQUEST,
@@ -1147,10 +1260,18 @@ async fn handle_http(
             ))
         }
         (&Method::POST, "/v1/demo/cellular-b") => {
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => Bytes::new(),
-            };
+            if !state.enable_demo_endpoints {
+                return Ok(static_response(
+                    StatusCode::NOT_FOUND,
+                    "application/json",
+                    NOT_FOUND_BODY,
+                ));
+            }
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES).await {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
             let body_str = String::from_utf8_lossy(&body_bytes);
             let online = body_str.contains("true");
             let cap = if online { "RcsActive" } else { "OfflineTimeout" };
@@ -1180,26 +1301,12 @@ async fn handle_http(
                 .get("x-goog-signature")
                 .and_then(|v| v.to_str().ok())
                 .and_then(decode_hmac_signature_hex);
-            let auth_header_owned = req
-                .headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
 
-            let body_bytes = match req.into_body().collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
-
+            // Fast-fail authentication headers BEFORE reading the HTTP body (anti-DoS).
             let mut oidc_verified = false;
             if let Some(ref verifier) = state.oidc_verifier {
-                match verifier.verify_bearer_header(auth_header_owned.as_deref()) {
+                let auth_hdr = req.headers().get("authorization").and_then(|v| v.to_str().ok());
+                match verifier.verify_bearer_header(auth_hdr) {
                     Ok(_) => {
                         oidc_verified = true;
                         state.metrics.oidc_auth_ok.fetch_add(1, Ordering::Relaxed);
@@ -1214,16 +1321,25 @@ async fn handle_http(
                     }
                 }
             }
+            if (!oidc_verified || sig_header_present) && sig_decoded.is_none() {
+                state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::UNAUTHORIZED,
+                    "application/json",
+                    UNAUTHORIZED_BODY,
+                ));
+            }
+
+            let body_bytes =
+                match collect_body_limited(req, MAX_WEBHOOK_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
 
             if !oidc_verified || sig_header_present {
-                let Some(sig_bytes) = sig_decoded else {
-                    state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
-                    return Ok(static_response(
-                        StatusCode::UNAUTHORIZED,
-                        "application/json",
-                        UNAUTHORIZED_BODY,
-                    ));
-                };
+                let sig_bytes = sig_decoded.expect("validated before body read");
                 if !verify_hmac_sha512_decoded(&state.hmac_template, &body_bytes, &sig_bytes) {
                     state.metrics.hmac_invalid.fetch_add(1, Ordering::Relaxed);
                     return Ok(static_response(
@@ -1235,6 +1351,19 @@ async fn handle_http(
             }
 
             let is_pubsub = pubsub::is_pubsub_envelope(&body_bytes);
+            if is_pubsub {
+                // Deduplicate Pub/Sub push retries by envelope `message.messageId` if present.
+                if let Some(ps_id) = extract_json_str(&body_bytes, b"\"messageId\"") {
+                    if !ps_id.is_empty() && !state.webhook_dedup.check_and_insert(ps_id.as_bytes())
+                    {
+                        return Ok(static_response(
+                            StatusCode::OK,
+                            "application/json",
+                            WEBHOOK_OK_BODY,
+                        ));
+                    }
+                }
+            }
             let direct_event = if !is_pubsub {
                 extract_json_str(&body_bytes, b"\"eventType\"")
             } else {
@@ -1258,6 +1387,7 @@ async fn handle_http(
                 let worker_idx = (msisdn_hash as usize) % state.workers.len();
                 if direct_event == Some("USER_MESSAGE") {
                     let text = extract_json_str(&body_bytes, b"\"text\"").map(str::to_string);
+                    let agent_id = extract_json_str(&body_bytes, b"\"agentId\"").map(str::to_string);
                     if let Some(ref t) = text {
                         if phone::is_optout_keyword(t) {
                             let msisdn_str = String::from_utf8_lossy(msisdn);
@@ -1267,14 +1397,22 @@ async fn handle_http(
                             }
                         }
                     }
-                    let _ = state.workers[worker_idx].try_enqueue_high(
-                        WorkerCommand::UserMessage {
+                    if state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::UserMessage {
                             msisdn_hash,
                             enqueued_at: Instant::now(),
                             text,
-                            agent_id: None,
-                        },
-                    );
+                            agent_id,
+                        })
+                        .is_err()
+                    {
+                        state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                        return Ok(static_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "application/json",
+                            OVERLOADED_BODY,
+                        ));
+                    }
                     return Ok(static_response(
                         StatusCode::OK,
                         "application/json",
@@ -1289,11 +1427,21 @@ async fn handle_http(
                     _ => RbmWebhookEvent::Delivered,
                 };
 
-                let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
-                    msg_id,
-                    event,
-                    enqueued_at: Instant::now(),
-                });
+                if state.workers[worker_idx]
+                    .try_enqueue_high(WorkerCommand::RbmWebhook {
+                        msg_id,
+                        event,
+                        enqueued_at: Instant::now(),
+                    })
+                    .is_err()
+                {
+                    state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                    return Ok(static_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "application/json",
+                        OVERLOADED_BODY,
+                    ));
+                }
                 return Ok(static_response(
                     StatusCode::OK,
                     "application/json",
@@ -1322,32 +1470,35 @@ async fn handle_http(
                 }
             };
 
-            match parsed {
+            let enqueue_res = match parsed {
                 ParsedRbmEvent::Delivered { msg_id, msisdn } => {
                     let (_, worker_idx) = route_worker(&msisdn);
-                    let _ =
-                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
+                    state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::RbmWebhook {
                             msg_id,
                             event: RbmWebhookEvent::Delivered,
                             enqueued_at: Instant::now(),
-                        });
+                        })
+                        .map_err(|_| ())
                 }
                 ParsedRbmEvent::Read { msg_id, msisdn } => {
                     let (_, worker_idx) = route_worker(&msisdn);
-                    let _ =
-                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
+                    state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::RbmWebhook {
                             msg_id,
                             event: RbmWebhookEvent::Read,
                             enqueued_at: Instant::now(),
-                        });
+                        })
+                        .map_err(|_| ())
                 }
                 ParsedRbmEvent::TtlExpired { msg_id, msisdn } => {
                     let (_, worker_idx) = route_worker(&msisdn);
-                    let _ =
-                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::TtlExpired {
+                    state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::TtlExpired {
                             msg_id,
                             enqueued_at: Instant::now(),
-                        });
+                        })
+                        .map_err(|_| ())
                 }
                 ParsedRbmEvent::Click {
                     msg_id,
@@ -1356,15 +1507,15 @@ async fn handle_http(
                     label,
                 } => {
                     let (msisdn_hash, worker_idx) = route_worker(&msisdn);
-                    let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::Click(
-                        Box::new(ClickCommand {
+                    state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::Click(Box::new(ClickCommand {
                             msg_id,
                             msisdn_hash,
                             button_type,
                             label,
                             enqueued_at: Instant::now(),
-                        }),
-                    ));
+                        })))
+                        .map_err(|_| ())
                 }
                 ParsedRbmEvent::UserMessage {
                     msisdn,
@@ -1382,26 +1533,38 @@ async fn handle_http(
                     }
                     let (msisdn_hash, worker_idx) = route_worker(&msisdn);
                     let data_text = text.or(file_url).or(location_query);
-                    let _ =
-                        state.workers[worker_idx].try_enqueue_high(WorkerCommand::UserMessage {
+                    state.workers[worker_idx]
+                        .try_enqueue_high(WorkerCommand::UserMessage {
                             msisdn_hash,
                             enqueued_at: Instant::now(),
                             text: data_text,
                             agent_id,
-                        });
+                        })
+                        .map_err(|_| ())
                 }
                 ParsedRbmEvent::Unsubscribed { msisdn } => {
                     if !msisdn.is_empty() && !state.optouts.is_opted_out(&msisdn) {
                         state.optouts.opt_out(&msisdn, "webhook");
                         state.metrics.optout_auto.fetch_add(1, Ordering::Relaxed);
                     }
+                    Ok(())
                 }
                 ParsedRbmEvent::Subscribed { msisdn } => {
                     if !msisdn.is_empty() {
                         state.optouts.opt_in(&msisdn);
                     }
+                    Ok(())
                 }
-                ParsedRbmEvent::Typing { .. } | ParsedRbmEvent::Ignored => {}
+                ParsedRbmEvent::Typing { .. } | ParsedRbmEvent::Ignored => Ok(()),
+            };
+
+            if enqueue_res.is_err() {
+                state.metrics.ring_full.fetch_add(1, Ordering::Relaxed);
+                return Ok(static_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    OVERLOADED_BODY,
+                ));
             }
 
             Ok(static_response(
@@ -1426,16 +1589,13 @@ async fn handle_http(
             let x_priority_high = is_high_priority_header(req.headers());
             let sample = (state.next_msg_seq.load(Ordering::Relaxed) & 63) == 0;
             let t0 = if sample { Some(Instant::now()) } else { None };
-            let body_bytes = match req.into_body().collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
+            let body_bytes =
+                match collect_body_limited(req, MAX_BATCH_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
 
             let check_optouts = !state.optouts.is_empty();
             let num_workers = state.workers.len();
@@ -1445,6 +1605,13 @@ async fn handle_http(
             let mut total_msgs = 0usize;
 
             for raw_line in body_bytes.split(|&b| b == b'\n') {
+                if total_msgs >= MAX_BATCH_LINES {
+                    return Ok(static_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "application/json",
+                        PAYLOAD_TOO_LARGE_BODY,
+                    ));
+                }
                 let mut start = 0usize;
                 let mut end = raw_line.len();
                 while start < end && matches!(raw_line[start], b' ' | b'\t' | b'\r') {
@@ -1645,25 +1812,17 @@ async fn handle_http(
                 }
             }
 
-            let client_id_owned;
-            let client_id: &[u8] = if let Some(ref cid) = resolved_client {
-                client_id_owned = cid.clone();
-                client_id_owned.as_bytes()
-            } else {
-                req.headers()
-                    .get("x-client-id")
-                    .map(|v| v.as_bytes())
-                    .unwrap_or(b"default")
-            };
             let default_account = resolved_client.as_deref().unwrap_or("default");
+            let client_id: &[u8] = default_account.as_bytes();
+            let edge_divisor = state.edge_threads.max(1) as f64;
             let tenant_tps = state
                 .oltp
                 .clients
                 .get(default_account)
                 .map(|c| c.rate_limit_tps.max(1) as f64)
                 .unwrap_or(state.rate_limit_tps);
-            let effective_tps = tenant_tps.min(state.rate_limit_tps);
-            let effective_burst = tenant_tps.min(state.rate_limit_burst);
+            let effective_tps = (tenant_tps.min(state.rate_limit_tps) / edge_divisor).max(1.0);
+            let effective_burst = (tenant_tps.min(state.rate_limit_burst) / edge_divisor).max(1.0);
             let allowed = LOCAL_LIMITER.with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let limiter = opt.get_or_insert_with(|| {
@@ -1680,16 +1839,13 @@ async fn handle_http(
                 ));
             }
 
-            let body_bytes = match req.into_body().collect().await {
-                Ok(collected) => collected.to_bytes(),
-                Err(_) => {
-                    return Ok(static_response(
-                        StatusCode::BAD_REQUEST,
-                        "application/json",
-                        BAD_REQUEST_BODY,
-                    ));
-                }
-            };
+            let body_bytes =
+                match collect_body_limited(req, MAX_SINGLE_MSG_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(resp) => return Ok(resp),
+                };
 
             let scan = rbm_payload::scan_fast_message(&body_bytes);
             let (msg_id, msisdn, out_payload, meta, body_high_prio) = if scan.is_rich {
@@ -1846,6 +2002,7 @@ where
     F: std::future::Future<Output = ()>,
 {
     tokio::pin!(shutdown);
+    let conn_sem = Arc::new(Semaphore::new(state.max_connections.max(1)));
     let mut drain_deadline: Option<tokio::time::Instant> = None;
     let mut drain_poll = tokio::time::interval(Duration::from_millis(100));
     drain_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1866,16 +2023,26 @@ where
                 }
                 accepted = listener.accept() => {
                     let (stream, _peer) = accepted?;
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let io = TokioIo::new(stream);
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let mut builder = auto::Builder::new(TokioExecutor::new());
                         builder
+                            .http1()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(5));
+                        builder
                             .http2()
-                            .max_concurrent_streams(4096)
-                            .initial_stream_window_size(1024 * 1024)
-                            .initial_connection_window_size(8 * 1024 * 1024);
+                            .timer(TokioTimer::new())
+                            .max_concurrent_streams(256)
+                            .initial_stream_window_size(64 * 1024)
+                            .initial_connection_window_size(512 * 1024);
                         let svc = service_fn(move |req| handle_http(req, Arc::clone(&st)));
                         let _ = builder.serve_connection_with_upgrades(io, svc).await;
                     });
@@ -1903,17 +2070,27 @@ where
                 }
                 accepted = listener.accept() => {
                     let (stream, _peer) = accepted?;
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let _ = stream.set_nodelay(true);
                     let io = TokioIo::new(stream);
                     let st = Arc::clone(&state);
 
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let mut builder = auto::Builder::new(TokioExecutor::new());
                         builder
+                            .http1()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(5));
+                        builder
                             .http2()
-                            .max_concurrent_streams(4096)
-                            .initial_stream_window_size(1024 * 1024)
-                            .initial_connection_window_size(8 * 1024 * 1024);
+                            .timer(TokioTimer::new())
+                            .max_concurrent_streams(256)
+                            .initial_stream_window_size(64 * 1024)
+                            .initial_connection_window_size(512 * 1024);
 
                         let svc = service_fn(move |req| handle_http(req, Arc::clone(&st)));
                         if let Err(err) = builder
@@ -2100,6 +2277,19 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(metrics.hmac_invalid.load(Ordering::Relaxed), 1);
+
+        // Oversized payload (>64 KiB) rejected with 413 Payload Too Large
+        let big_body = Bytes::from(vec![b'x'; MAX_SINGLE_MSG_BODY_BYTES + 1024]);
+        let big_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Full::new(big_body))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(big_req).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
 
         let _ = std::fs::remove_dir_all(&wal_dir);
     }

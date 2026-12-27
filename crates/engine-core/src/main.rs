@@ -106,7 +106,19 @@ struct Args {
     pubsub_oidc_audience: Option<String>,
 
     #[arg(long)]
+    pubsub_oidc_service_account: Option<String>,
+
+    #[arg(long)]
     pubsub_jwks_json: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    enable_demo_endpoints: bool,
+
+    #[arg(long, default_value_t = 2048)]
+    max_connections: usize,
+
+    #[arg(long)]
+    cors_origin: Option<String>,
 
     #[arg(long, default_value_t = 0)]
     wal_prealloc_mb: u64,
@@ -214,14 +226,32 @@ async fn main() -> anyhow::Result<()> {
         args.fallback_email_url.clone(),
         args.allow_private_webhooks,
     );
+    if args.hmac_secret == "motor-rcs-rbm-secret" {
+        tracing::warn!("using default development --hmac-secret; set a strong secret in production");
+    }
     let oauth = Arc::new(OAuthTokenManager::from_env());
     let oidc_verifier = if let Some(ref aud) = args.pubsub_oidc_audience {
-        let verifier = OidcVerifier::new(OidcConfig::for_google(aud.clone()));
+        let cfg = match args.pubsub_oidc_service_account {
+            Some(ref email) => OidcConfig::for_google_service_account(aud.clone(), email.clone()),
+            None => {
+                tracing::warn!(
+                    audience = %aud,
+                    "pubsub_oidc_audience set without --pubsub-oidc-service-account email pinning"
+                );
+                OidcConfig::for_google(aud.clone())
+            }
+        };
+        let verifier = OidcVerifier::new(cfg);
         if let Some(ref jwks) = args.pubsub_jwks_json {
             let loaded = verifier.load_jwks_json(jwks)?;
+            if loaded == 0 {
+                anyhow::bail!("pubsub_jwks_json loaded 0 valid >=2048-bit RS256 keys");
+            }
             tracing::info!(audience = %aud, keys = loaded, "loaded Cloud Pub/Sub OIDC JWKS");
         } else {
-            tracing::warn!(audience = %aud, "pubsub_oidc_audience set without pubsub_jwks_json");
+            anyhow::bail!(
+                "invalid configuration: --pubsub-oidc-audience requires --pubsub-jwks-json"
+            );
         }
         Some(Arc::new(verifier))
     } else {
@@ -334,6 +364,9 @@ async fn main() -> anyhow::Result<()> {
     );
     state.idempotency = idempotency;
     state.require_auth = args.require_auth;
+    state.enable_demo_endpoints = args.enable_demo_endpoints;
+    state.max_connections = args.max_connections;
+    state.cors_origin = args.cors_origin;
     state.max_inflight_per_worker = args.max_inflight;
     state.max_inflight_per_tenant = args.max_inflight_per_tenant;
     state.tenant_inflight = tenant_inflight;

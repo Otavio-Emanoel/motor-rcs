@@ -1,10 +1,12 @@
 //! PostgreSQL 16 OLTP bootstrap loader and lock-free `DashMap` cache.
 //! The hot path only reads from RAM and never issues synchronous SQL queries.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
@@ -133,9 +135,29 @@ impl OltpCache {
         Ok((cache, pool))
     }
 
+    /// Computes lowercase hex SHA-256 hash of a raw API key for storage/lookup in `api_keys.key_hash`.
+    pub fn hash_api_key(raw_key: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = Sha256::digest(raw_key.as_bytes());
+        let mut out = Vec::with_capacity(64);
+        for b in digest {
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0f) as usize]);
+        }
+        // SAFETY: `HEX` contains strictly ASCII hex digits.
+        unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    /// Registers a raw API key by storing its SHA-256 hash in the RAM cache.
+    pub fn insert_api_key_hashed(&self, raw_key: &str, client_id: impl Into<String>) {
+        self.api_keys
+            .insert(Self::hash_api_key(raw_key), client_id.into());
+    }
+
     /// Reloads clients, API keys, campaigns, credit balances, brands, and agents
-    /// from Postgres into `DashMap`.
+    /// from Postgres into `DashMap`, pruning any revoked, inactive, or deleted entities.
     pub async fn refresh(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let mut seen_clients = HashSet::new();
         match sqlx::query(
             "SELECT id, rate_limit_tps, active, COALESCE(billing_regime, 'prepaid') AS billing_regime FROM clients",
         )
@@ -148,6 +170,7 @@ impl OltpCache {
                     let rate_limit_tps: i32 = row.get("rate_limit_tps");
                     let active: bool = row.get("active");
                     let billing_regime: String = row.get("billing_regime");
+                    seen_clients.insert(id.clone());
                     self.clients.insert(
                         id.clone(),
                         ClientRecord {
@@ -171,6 +194,7 @@ impl OltpCache {
                     let id: String = row.get("id");
                     let rate_limit_tps: i32 = row.get("rate_limit_tps");
                     let active: bool = row.get("active");
+                    seen_clients.insert(id.clone());
                     self.clients.insert(
                         id.clone(),
                         ClientRecord {
@@ -183,27 +207,33 @@ impl OltpCache {
                 }
             }
         }
+        self.clients.retain(|k, _| seen_clients.contains(k));
 
         let key_rows =
             sqlx::query("SELECT key_hash, client_id FROM api_keys WHERE active = TRUE")
                 .fetch_all(pool)
                 .await?;
+        let mut seen_keys = HashSet::with_capacity(key_rows.len());
         for row in key_rows {
             let key_hash: String = row.get("key_hash");
             let client_id: String = row.get("client_id");
+            seen_keys.insert(key_hash.clone());
             self.api_keys.insert(key_hash, client_id);
         }
+        self.api_keys.retain(|k, _| seen_keys.contains(k));
 
         let camp_rows = sqlx::query(
             "SELECT id, client_id, fallback_enabled, active FROM campaigns WHERE active = TRUE",
         )
         .fetch_all(pool)
         .await?;
+        let mut seen_camps = HashSet::with_capacity(camp_rows.len());
         for row in camp_rows {
             let id: String = row.get("id");
             let client_id: String = row.get("client_id");
             let fallback_enabled: bool = row.get("fallback_enabled");
             let active: bool = row.get("active");
+            seen_camps.insert(id.clone());
             self.campaigns.insert(
                 id.clone(),
                 CampaignRecord {
@@ -214,15 +244,19 @@ impl OltpCache {
                 },
             );
         }
+        self.campaigns.retain(|k, _| seen_camps.contains(k));
 
         let bal_rows = sqlx::query("SELECT client_id, balance_units FROM credit_balances")
             .fetch_all(pool)
             .await?;
+        let mut seen_bals = HashSet::with_capacity(bal_rows.len());
         for row in bal_rows {
             let client_id: String = row.get("client_id");
             let balance_units: i64 = row.get("balance_units");
+            seen_bals.insert(client_id.clone());
             self.balances.insert(client_id, balance_units);
         }
+        self.balances.retain(|k, _| seen_bals.contains(k));
 
         match sqlx::query(
             "SELECT id, account_id, name, display_name FROM brands WHERE archived_at IS NULL",
@@ -231,11 +265,13 @@ impl OltpCache {
         .await
         {
             Ok(brand_rows) => {
+                let mut seen_brands = HashSet::with_capacity(brand_rows.len());
                 for row in brand_rows {
                     let id: String = row.get("id");
                     let account_id: String = row.get("account_id");
                     let name: String = row.get("name");
                     let display_name: String = row.get("display_name");
+                    seen_brands.insert(id.clone());
                     self.brands.insert(
                         id.clone(),
                         BrandRecord {
@@ -246,6 +282,7 @@ impl OltpCache {
                         },
                     );
                 }
+                self.brands.retain(|k, _| seen_brands.contains(k));
             }
             Err(err) => {
                 tracing::debug!(error = %err, "OLTP brands table unavailable; skipping");
@@ -259,6 +296,7 @@ impl OltpCache {
         .await
         {
             Ok(agent_rows) => {
+                let mut seen_agents = HashSet::with_capacity(agent_rows.len());
                 for row in agent_rows {
                     let id: String = row.get("id");
                     let account_id: String = row.get("account_id");
@@ -269,6 +307,7 @@ impl OltpCache {
                     let sms_sender_id: Option<String> = row.get("sms_sender_id");
                     let billing_config: String = row.get("billing_config");
                     let active: bool = row.get("active");
+                    seen_agents.insert(id.clone());
                     self.agents.insert(
                         id.clone(),
                         AgentRecord {
@@ -284,6 +323,7 @@ impl OltpCache {
                         },
                     );
                 }
+                self.agents.retain(|k, _| seen_agents.contains(k));
             }
             Err(err) => {
                 tracing::debug!(error = %err, "OLTP agents table unavailable; skipping");
@@ -293,10 +333,15 @@ impl OltpCache {
         Ok(())
     }
 
-    /// Resolves `client_id` from an optional `X-Api-Key` header in RAM (zero SQL).
+    /// Resolves `client_id` from an API key in RAM (zero SQL), supporting both
+    /// SHA-256 hashed `key_hash` entries and legacy plaintext dev keys.
     #[inline]
     pub fn resolve_client_by_api_key(&self, api_key: &str) -> Option<String> {
-        self.api_keys.get(api_key).map(|v| v.value().clone())
+        let hashed = Self::hash_api_key(api_key);
+        self.api_keys
+            .get(&hashed)
+            .or_else(|| self.api_keys.get(api_key))
+            .map(|v| v.value().clone())
     }
 
     /// Authenticates a request in RAM (zero SQL) by checking `api_key` first, then
@@ -330,8 +375,8 @@ impl OltpCache {
                 })
             })?;
 
-        let client_id = self.api_keys.get(candidate_key)?;
-        let client = self.clients.get(client_id.value())?;
+        let client_id = self.resolve_client_by_api_key(candidate_key)?;
+        let client = self.clients.get(&client_id)?;
         if !client.active {
             return None;
         }
@@ -443,6 +488,23 @@ mod tests {
         assert!(cache.authenticate_request(None, None).is_none());
         assert!(cache
             .authenticate_request(Some("unknown"), Some("Bearer dev-key-default"))
+            .is_none());
+    }
+
+    #[test]
+    fn hashed_api_key_auth_and_revocation_work() {
+        let cache = OltpCache::with_defaults();
+        cache.insert_api_key_hashed("super-secret-prod-key", "default");
+        let client = cache
+            .authenticate_request(Some("super-secret-prod-key"), None)
+            .expect("SHA-256 hashed key should authenticate");
+        assert_eq!(client.id, "default");
+
+        // Simulating revocation retain behavior
+        let active: HashSet<String> = HashSet::new();
+        cache.api_keys.retain(|k, _| active.contains(k));
+        assert!(cache
+            .authenticate_request(Some("super-secret-prod-key"), None)
             .is_none());
     }
 
