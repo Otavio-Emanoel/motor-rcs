@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 interface LiveMetrics {
   tps: number;
   fallback_pct: number;
   dlq_size: number;
+  dlq_enqueued?: number;
   rss_mb: number;
   p50_ms: number;
   p95_ms: number;
@@ -16,6 +17,15 @@ interface LiveMetrics {
   read_rcs: number;
   fallback_sms: number;
   delivered_sms: number;
+  ready?: boolean;
+  draining?: boolean;
+  wal_replay_done?: boolean;
+  smpp_connected?: boolean;
+  oauth_ok?: boolean;
+  cb_short_circuited?: number;
+  ssrf_blocked?: number;
+  wal_fsyncs?: number;
+  wal_records_written?: number;
 }
 
 interface PhoneEvent {
@@ -36,10 +46,16 @@ interface ClickHouseHistory {
   }>;
 }
 
+interface RuntimeEndpoints {
+  httpBase: string;
+  wsUrl: string;
+}
+
 const DEFAULT_METRICS: LiveMetrics = {
   tps: 0,
   fallback_pct: 0,
   dlq_size: 0,
+  dlq_enqueued: 0,
   rss_mb: 0,
   p50_ms: 0,
   p95_ms: 0,
@@ -50,11 +66,54 @@ const DEFAULT_METRICS: LiveMetrics = {
   read_rcs: 0,
   fallback_sms: 0,
   delivered_sms: 0,
+  ready: true,
+  draining: false,
+  wal_replay_done: true,
+  smpp_connected: true,
+  oauth_ok: true,
+  cb_short_circuited: 0,
+  ssrf_blocked: 0,
+  wal_fsyncs: 0,
+  wal_records_written: 0,
 };
+
+function deriveBrowserEndpoints(): RuntimeEndpoints {
+  const isHttps = window.location.protocol === "https:";
+  const httpProto = isHttps ? "https:" : "http:";
+  const wsProto = isHttps ? "wss:" : "ws:";
+  const host = window.location.hostname;
+  return {
+    httpBase: `${httpProto}//${host}:18080`,
+    wsUrl: `${wsProto}//${host}:18080/ws`,
+  };
+}
+
+async function apiFetch(url: string, init?: RequestInit, timeoutMs = 8000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const txt = await res.text();
+        if (txt) detail = `${detail}: ${txt.slice(0, 160)}`;
+      } catch {
+        // ignore body read error
+      }
+      throw new Error(detail);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export default function HomePage() {
   const [metrics, setMetrics] = useState<LiveMetrics>(DEFAULT_METRICS);
   const [wsConnected, setWsConnected] = useState(false);
+  const [endpoints, setEndpoints] = useState<RuntimeEndpoints | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [phoneAEvents, setPhoneAEvents] = useState<PhoneEvent[]>([]);
   const [phoneBEvents, setPhoneBEvents] = useState<PhoneEvent[]>([]);
   const [phoneBOnline, setPhoneBOnline] = useState(true);
@@ -64,46 +123,65 @@ export default function HomePage() {
   const [sending, setSending] = useState(false);
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const engineHttpBase = useMemo(() => {
-    if (process.env.NEXT_PUBLIC_ENGINE_HTTP_URL) {
-      return process.env.NEXT_PUBLIC_ENGINE_HTTP_URL;
-    }
-    if (typeof window !== "undefined") {
-      return `http://${window.location.hostname}:18080`;
-    }
-    return "http://localhost:18080";
-  }, []);
-
-  const engineWsUrl = useMemo(() => {
-    if (process.env.NEXT_PUBLIC_ENGINE_WS_URL) {
-      return process.env.NEXT_PUBLIC_ENGINE_WS_URL;
-    }
-    if (typeof window !== "undefined") {
-      return `ws://${window.location.hostname}:18080/ws`;
-    }
-    return "ws://localhost:18080/ws";
-  }, []);
-
+  // Resolve runtime endpoints client-side after hydration (zero SSR mismatch, protocol-aware).
   useEffect(() => {
+    let active = true;
+    const loadConfig = async () => {
+      const fallback = deriveBrowserEndpoints();
+      try {
+        const res = await apiFetch("/api/config", undefined, 3000);
+        const cfg = (await res.json()) as { engineHttpUrl?: string; engineWsUrl?: string };
+        if (!active) return;
+        setEndpoints({
+          httpBase: (cfg.engineHttpUrl || fallback.httpBase).replace(/\/+$/, ""),
+          wsUrl: cfg.engineWsUrl || fallback.wsUrl,
+        });
+      } catch {
+        if (active) setEndpoints(fallback);
+      }
+    };
+    loadConfig();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Resilient WebSocket connection with exponential backoff + jitter (1s -> 15s cap).
+  useEffect(() => {
+    if (!endpoints) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let unmounted = false;
+    let attempt = 0;
 
     const connect = () => {
       if (unmounted) return;
-      ws = new WebSocket(engineWsUrl);
-      ws.onopen = () => setWsConnected(true);
+      try {
+        ws = new WebSocket(endpoints.wsUrl);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        attempt = 0;
+        setWsConnected(true);
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+
       ws.onclose = () => {
         setWsConnected(false);
-        if (!unmounted) {
-          reconnectTimer = setTimeout(connect, 1500);
-        }
+        if (!unmounted) scheduleReconnect();
       };
+
       ws.onmessage = (evt) => {
         try {
           const data = JSON.parse(evt.data);
           if (data.type === "metrics") {
-            setMetrics(data as LiveMetrics);
+            setMetrics((prev) => ({ ...prev, ...(data as LiveMetrics) }));
           } else if (data.type === "event") {
             const ev = data as PhoneEvent;
             if (ev.msisdn === "+5511999990001") {
@@ -125,6 +203,13 @@ export default function HomePage() {
       };
     };
 
+    const scheduleReconnect = () => {
+      const base = Math.min(1000 * Math.pow(2, attempt), 15000);
+      const jitter = Math.floor(Math.random() * 500);
+      attempt = Math.min(attempt + 1, 5);
+      reconnectTimer = setTimeout(connect, base + jitter);
+    };
+
     connect();
     return () => {
       unmounted = true;
@@ -132,42 +217,50 @@ export default function HomePage() {
       if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
       ws?.close();
     };
-  }, [engineWsUrl]);
+  }, [endpoints]);
 
-  const sendRichCard = async (msisdn: string) => {
-    setSending(true);
-    try {
-      if (msisdn === "+5511999990002" && !phoneBOnline) {
-        if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
-        let remaining = 3000;
-        setCountdownMs(remaining);
-        countdownTimerRef.current = setInterval(() => {
-          remaining = Math.max(0, remaining - 100);
+  const sendRichCard = useCallback(
+    async (msisdn: string) => {
+      if (!endpoints) return;
+      setSending(true);
+      setErrorBanner(null);
+      try {
+        if (msisdn === "+5511999990002" && !phoneBOnline) {
+          if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
+          let remaining = 3000;
           setCountdownMs(remaining);
-          if (remaining === 0 && countdownTimerRef.current) {
-            clearInterval(countdownTimerRef.current);
-            countdownTimerRef.current = null;
-          }
-        }, 100);
-      }
+          countdownTimerRef.current = setInterval(() => {
+            remaining = Math.max(0, remaining - 100);
+            setCountdownMs(remaining);
+            if (remaining === 0 && countdownTimerRef.current) {
+              clearInterval(countdownTimerRef.current);
+              countdownTimerRef.current = null;
+            }
+          }, 100);
+        }
 
-      await fetch(`${engineHttpBase}/v1/demo/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          msisdn,
-          richCard: {
-            title: "Oferta Relampago RCS",
-            description: "50% OFF exclusivo via canal RCS Business Messaging!",
-            button: "Resgatar Cupom",
-          },
-          text: "Oferta Relampago RCS: 50% OFF exclusivo! Resgate seu cupom.",
-        }),
-      });
-    } finally {
-      setSending(false);
-    }
-  };
+        await apiFetch(`${endpoints.httpBase}/v1/demo/send`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            msisdn,
+            richCard: {
+              title: "Oferta Relampago RCS",
+              description: "50% OFF exclusivo via canal RCS Business Messaging!",
+              button: "Resgatar Cupom",
+            },
+            text: "Oferta Relampago RCS: 50% OFF exclusivo! Resgate seu cupom.",
+          }),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Falha ao enviar mensagem";
+        setErrorBanner(`Erro no envio (${msisdn}): ${msg}`);
+      } finally {
+        setSending(false);
+      }
+    },
+    [endpoints, phoneBOnline]
+  );
 
   const sendBothTest = async () => {
     await Promise.all([
@@ -177,32 +270,54 @@ export default function HomePage() {
   };
 
   const simulateReadPhoneA = async (messageId: string) => {
-    await fetch(`${engineHttpBase}/v1/demo/read`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messageId,
-        msisdn: "+5511999990001",
-      }),
-    });
+    if (!endpoints) return;
+    setErrorBanner(null);
+    try {
+      await apiFetch(`${endpoints.httpBase}/v1/demo/read`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messageId,
+          msisdn: "+5511999990001",
+        }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Falha ao simular READ";
+      setErrorBanner(`Erro ao enviar READ: ${msg}`);
+    }
   };
 
   const togglePhoneBData = async () => {
-    const nextOnline = !phoneBOnline;
+    if (!endpoints) return;
+    const previous = phoneBOnline;
+    const nextOnline = !previous;
     setPhoneBOnline(nextOnline);
-    await fetch(`${engineHttpBase}/v1/demo/cellular-b`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ online: nextOnline }),
-    });
+    setErrorBanner(null);
+    try {
+      await apiFetch(`${endpoints.httpBase}/v1/demo/cellular-b`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ online: nextOnline }),
+      });
+    } catch (err) {
+      // Roll back optimistic state on network/server failure.
+      setPhoneBOnline(previous);
+      const msg = err instanceof Error ? err.message : "Falha ao alternar dados móveis";
+      setErrorBanner(`Falha ao alternar rede do Celular B: ${msg}`);
+    }
   };
 
   const fetchClickHouseHistory = async () => {
+    if (!endpoints) return;
     setLoadingHistory(true);
+    setErrorBanner(null);
     try {
-      const res = await fetch(`${engineHttpBase}/v1/analytics/history`);
+      const res = await apiFetch(`${endpoints.httpBase}/v1/analytics/history`);
       const json = (await res.json()) as ClickHouseHistory;
       setHistory(json);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Falha ao consultar ClickHouse";
+      setErrorBanner(`Erro ao consultar MVs ClickHouse: ${msg}`);
     } finally {
       setLoadingHistory(false);
     }
@@ -216,14 +331,30 @@ export default function HomePage() {
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+      {/* Error Banner */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-4 border-2 border-[#1A1917] bg-[#FF4D2E] px-4 py-3 font-mono text-xs font-bold text-white shadow-[4px_4px_0_#1A1917]"
+        >
+          <span>⚠ {errorBanner}</span>
+          <button
+            onClick={() => setErrorBanner(null)}
+            className="border border-white px-2 py-0.5 uppercase cursor-pointer"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {/* Masthead Editorial Risograph */}
       <header className="riso-card mb-8 p-6 relative">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="mb-2 flex items-center gap-2 font-mono text-xs uppercase tracking-widest">
-              <span className="bg-[#1A1917] px-2 py-0.5 text-[#F5F1E6]">EDIÇÃO // FASE 04</span>
+              <span className="bg-[#1A1917] px-2 py-0.5 text-[#F5F1E6]">MOTOR RCS // PROD</span>
               <span className="border border-[#1A1917] bg-[#FFD12A] px-2 py-0.5 font-bold">
-                RUST THREAD-PER-CORE
+                RUST SHARED-NOTHING • MIMALLOC
               </span>
             </div>
             <h1 className="text-3xl font-black uppercase tracking-tight sm:text-4xl">
@@ -231,7 +362,7 @@ export default function HomePage() {
               <span className="text-[#FF4D2E] mix-blend-multiply">SMS FALLBACK</span>
             </h1>
             <p className="mt-1 font-mono text-xs text-stone-600">
-              WAL LZ4 • TIMING WHEEL O(1) • SMPP 3.4 • POSTGRES 16 • CLICKHOUSE OLAP
+              WAL XXH3+LZ4 • TIMING WHEEL 3-LVL • RUSTLS H2 • SMPP 3.4 • CLICKHOUSE OLAP
             </p>
           </div>
 
@@ -246,7 +377,7 @@ export default function HomePage() {
             </div>
             <button
               onClick={sendBothTest}
-              disabled={sending}
+              disabled={sending || !endpoints}
               className="riso-btn bg-[#0052CC] px-5 py-2.5 font-mono text-xs font-bold uppercase tracking-wider text-white disabled:opacity-50 cursor-pointer"
             >
               {sending ? "ENVIANDO..." : "▶ DISPARAR TESTE (A + B)"}
@@ -258,7 +389,7 @@ export default function HomePage() {
       {/* Section 01: Live Telemetry */}
       <section className="mb-8">
         <div className="mb-3 flex items-center justify-between font-mono text-xs font-bold uppercase tracking-widest">
-          <span>01 // TELEMETRIA EM TEMPO REAL</span>
+          <span>01 // TELEMETRIA &amp; SAÚDE SRE EM TEMPO REAL</span>
           <span className="text-stone-600">STREAMING 1.0s</span>
         </div>
         <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
@@ -281,7 +412,7 @@ export default function HomePage() {
             </p>
           </div>
           <div className="riso-card p-4">
-            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">Fila DLQ</p>
+            <p className="font-mono text-[11px] font-bold uppercase text-stone-600">DLQ Pendente</p>
             <p className="mt-1 font-mono text-3xl font-black text-[#0052CC]">
               {metrics.dlq_size}
             </p>
@@ -296,6 +427,46 @@ export default function HomePage() {
               <span className="ml-1 text-base font-bold">MB</span>
             </p>
             <p className="mt-1 font-mono text-[11px] text-stone-600">Teto container: 300 MB</p>
+          </div>
+        </div>
+
+        {/* SRE Operational Strip */}
+        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 font-mono text-[11px]">
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">Readiness</p>
+            <p className={`font-black ${metrics.ready ? "text-[#008A5C]" : "text-[#FF4D2E]"}`}>
+              {metrics.draining ? "DRAINING" : metrics.ready ? "READY" : "NOT READY"}
+            </p>
+          </div>
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">SMPP Shards</p>
+            <p className={`font-black ${metrics.smpp_connected ? "text-[#008A5C]" : "text-[#FF4D2E]"}`}>
+              {metrics.smpp_connected ? "BOUND" : "DEGRADED"}
+            </p>
+          </div>
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">WAL Fsyncs</p>
+            <p className="font-black text-[#1A1917]">
+              {(metrics.wal_fsyncs ?? 0).toLocaleString()}
+            </p>
+          </div>
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">WAL Records</p>
+            <p className="font-black text-[#1A1917]">
+              {(metrics.wal_records_written ?? 0).toLocaleString()}
+            </p>
+          </div>
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">CB Trips</p>
+            <p className="font-black text-[#0052CC]">
+              {(metrics.cb_short_circuited ?? 0).toLocaleString()}
+            </p>
+          </div>
+          <div className="border-2 border-[#1A1917] bg-[#FAF7EF] px-3 py-2">
+            <p className="text-stone-600 uppercase">SSRF Blocked</p>
+            <p className="font-black text-[#FF4D2E]">
+              {(metrics.ssrf_blocked ?? 0).toLocaleString()}
+            </p>
           </div>
         </div>
       </section>
@@ -320,7 +491,8 @@ export default function HomePage() {
               </div>
               <button
                 onClick={() => sendRichCard("+5511999990001")}
-                className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer"
+                disabled={!endpoints}
+                className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer disabled:opacity-50"
               >
                 + Enviar RCS
               </button>
@@ -385,7 +557,8 @@ export default function HomePage() {
               <div className="flex flex-wrap gap-2">
                 <button
                   onClick={togglePhoneBData}
-                  className={`riso-btn px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer ${
+                  disabled={!endpoints}
+                  className={`riso-btn px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer disabled:opacity-50 ${
                     phoneBOnline
                       ? "bg-[#FF4D2E] text-white"
                       : "bg-[#008A5C] text-white"
@@ -395,7 +568,8 @@ export default function HomePage() {
                 </button>
                 <button
                   onClick={() => sendRichCard("+5511999990002")}
-                  className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer"
+                  disabled={!endpoints}
+                  className="riso-btn bg-[#FFD12A] px-3 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer disabled:opacity-50"
                 >
                   + Enviar
                 </button>
@@ -478,11 +652,11 @@ export default function HomePage() {
         <div className="riso-card p-5">
           <div className="mb-3 flex items-center justify-between">
             <p className="font-mono text-xs font-bold uppercase tracking-widest">
-              04 // CLICKHOUSE OLAP
+              04 // CLICKHOUSE OLAP (24H)
             </p>
             <button
               onClick={fetchClickHouseHistory}
-              disabled={loadingHistory}
+              disabled={loadingHistory || !endpoints}
               className="riso-btn bg-[#1A1917] px-3 py-1.5 font-mono text-xs font-bold uppercase text-[#F5F1E6] disabled:opacity-50 cursor-pointer"
             >
               {loadingHistory ? "CONSULTANDO..." : "CONSULTAR MVs"}
@@ -514,21 +688,31 @@ export default function HomePage() {
                 </table>
               </div>
               {history.stats.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {history.stats.map((s, idx) => (
-                    <span
-                      key={idx}
-                      className="border border-[#1A1917] bg-[#FFD12A] px-2 py-0.5 text-[11px] font-bold"
-                    >
-                      {s.channel}: {Number(s.unique_recipients).toLocaleString()} únicos (HLL)
-                    </span>
-                  ))}
+                <div className="space-y-2">
+                  {history.stats.map((s, idx) => {
+                    const p = Array.isArray(s.percentiles_us) ? s.percentiles_us : [];
+                    return (
+                      <div
+                        key={idx}
+                        className="flex flex-wrap items-center justify-between gap-2 border border-[#1A1917] bg-[#FFD12A] px-2 py-1 text-[11px] font-bold"
+                      >
+                        <span>
+                          {s.channel}: {Number(s.unique_recipients).toLocaleString()} únicos (HLL)
+                        </span>
+                        {p.length >= 4 && (
+                          <span>
+                            t-digest: p50={(p[0] / 1000).toFixed(2)}ms • p99={(p[2] / 1000).toFixed(2)}ms • p99.9={(p[3] / 1000).toFixed(2)}ms
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
           ) : (
             <p className="font-mono text-xs text-stone-600">
-              Clique em &quot;CONSULTAR MVs&quot; para ler as agregações pré-computadas de{" "}
+              Clique em &quot;CONSULTAR MVs&quot; para ler as agregações pré-computadas (últimas 24h) de{" "}
               <span className="font-bold">campaign_minute_counts</span> e{" "}
               <span className="font-bold">campaign_minute_stats</span>.
             </p>
