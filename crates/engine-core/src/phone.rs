@@ -141,15 +141,66 @@ fn digits_only(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
-/// Normalizes a Brazilian MSISDN to E.164 format (`+<digits>`).
+/// Zero-allocation fast check for already-normalized E.164 MSISDNs (`+<7..=15 ASCII digits>`),
+/// ensuring Brazilian `+55` 12-digit legacy mobile numbers still take the normalization path.
+#[inline]
+pub fn is_already_e164_normalized(raw: &[u8]) -> bool {
+    let len = raw.len();
+    if !(8..=16).contains(&len) || raw[0] != b'+' {
+        return false;
+    }
+    if !raw[1..].iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // 12-digit +55<DDD><6-9xxxxxxx> needs 9th-digit insertion.
+    if len == 13
+        && raw[1] == b'5'
+        && raw[2] == b'5'
+        && (b'6'..=b'9').contains(&raw[5])
+    {
+        return false;
+    }
+    true
+}
+
+/// Normalizes an MSISDN to E.164 format (`+<digits>`, max 15 digits per ITU-T E.164).
 ///
-/// - Strips all non-digit characters.
-/// - Returns `None` if empty or fewer than 10 digits.
-/// - Prepends country code `55` for 10- and 11-digit numbers.
-/// - Inserts the mandatory 9th digit (`9`) for 10-digit Brazilian mobile numbers
-///   (2-digit area code + 8-digit subscriber number starting with `6..=9`).
+/// - Preserves explicit foreign international prefixes (`+<cc>...` or `00<cc>...`) without prepending `+55`.
+/// - Strips formatting characters and leading `00` IDD prefixes.
+/// - Prepends country code `55` for unprefixed 10- and 11-digit Brazilian numbers.
+/// - Inserts the mandatory 9th digit (`9`) for Brazilian mobile numbers lacking it
+///   (both 10-digit local `<DDD><6-9xxxxxxx>` and 12-digit `55<DDD><6-9xxxxxxx>`).
+/// - Rejects numbers shorter than minimum length or exceeding 15 E.164 digits.
 pub fn normalize_msisdn_br(raw: &str) -> Option<String> {
-    let digits = digits_only(raw);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_plus = trimmed.starts_with('+');
+    let mut digits = digits_only(trimmed);
+    let mut explicit_intl = has_plus;
+    if !has_plus && digits.starts_with("00") && digits.len() >= 9 {
+        digits.drain(..2);
+        explicit_intl = true;
+    }
+
+    if digits.len() > 15 {
+        return None;
+    }
+
+    if explicit_intl {
+        if digits.len() < 7 {
+            return None;
+        }
+        if digits.starts_with("55") && digits.len() == 12 {
+            let first_local = digits.as_bytes()[4];
+            if (b'6'..=b'9').contains(&first_local) {
+                return Some(format!("+55{}9{}", &digits[2..4], &digits[4..]));
+            }
+        }
+        return Some(format!("+{digits}"));
+    }
+
     if digits.len() < 10 {
         return None;
     }
@@ -164,6 +215,9 @@ pub fn normalize_msisdn_br(raw: &str) -> Option<String> {
             }
         }
         11 => Some(format!("+55{digits}")),
+        12 if digits.starts_with("55") && (b'6'..=b'9').contains(&digits.as_bytes()[4]) => {
+            Some(format!("+55{}9{}", &digits[2..4], &digits[4..]))
+        }
         _ => Some(format!("+{digits}")),
     }
 }
@@ -172,7 +226,8 @@ pub fn normalize_msisdn_br(raw: &str) -> Option<String> {
 ///
 /// - Preserves Brazilian toll-free numbers (`0800...`, `550800...`, `55800...`)
 ///   as `0800<digits>` without a `+55` prefix.
-/// - Formats E.164 inputs (leading `+` or `55` country code with >= 10 digits) with `+`.
+/// - Formats E.164 inputs (leading `+` or `55` country code with >= 12 digits, avoiding
+///   collision with Rio Grande do Sul DDD `55` local 10/11-digit numbers) with `+`.
 /// - Falls back to stripped ASCII digits otherwise.
 pub fn normalize_dial_phone(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -192,7 +247,7 @@ pub fn normalize_dial_phone(raw: &str) -> String {
         return digits;
     }
 
-    if has_plus || (digits.starts_with("55") && digits.len() >= 10) {
+    if has_plus || (digits.starts_with("55") && digits.len() >= 12) {
         format!("+{digits}")
     } else {
         digits
@@ -350,5 +405,45 @@ mod tests {
         assert!(!is_optout_keyword("pare agora"));
         assert!(!is_optout_keyword("oi"));
         assert!(!is_optout_keyword(""));
+    }
+
+    #[test]
+    fn normalize_msisdn_handles_foreign_e164_idd_12digit_br_and_e164_cap() {
+        // Explicit foreign E.164 preserved without +55
+        assert_eq!(
+            normalize_msisdn_br("+1 (415) 555-0100"),
+            Some("+14155550100".to_string())
+        );
+        assert_eq!(
+            normalize_msisdn_br("+44 7911 123456"),
+            Some("+447911123456".to_string())
+        );
+        // Leading 00 IDD stripped
+        assert_eq!(
+            normalize_msisdn_br("0014155550100"),
+            Some("+14155550100".to_string())
+        );
+        // 12-digit Brazilian mobile (55 + DDD + 8-digit starting with 6..=9) inserts 9th digit
+        assert_eq!(
+            normalize_msisdn_br("+551188887777"),
+            Some("+5511988887777".to_string())
+        );
+        assert_eq!(
+            normalize_msisdn_br("551188887777"),
+            Some("+5511988887777".to_string())
+        );
+        // 12-digit Brazilian landline stays 12 digits
+        assert_eq!(
+            normalize_msisdn_br("+551133334444"),
+            Some("+551133334444".to_string())
+        );
+        // Exceeding 15 E.164 digits rejected
+        assert_eq!(normalize_msisdn_br("+1234567890123456"), None);
+        // Rio Grande do Sul DDD 55 local number not misclassified as +55 country code in dial phone
+        assert_eq!(normalize_dial_phone("(55) 99999-8888"), "55999998888");
+        assert!(is_already_e164_normalized(b"+5511999990001"));
+        assert!(is_already_e164_normalized(b"+14155550100"));
+        assert!(!is_already_e164_normalized(b"+551188887777"));
+        assert!(!is_already_e164_normalized(b"11999990001"));
     }
 }

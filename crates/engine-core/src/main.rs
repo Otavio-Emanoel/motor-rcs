@@ -16,6 +16,7 @@ use engine_core::oauth::OAuthTokenManager;
 use engine_core::oidc::{OidcConfig, OidcVerifier};
 use engine_core::oltp::OltpCache;
 use engine_core::phone::OptOutRegistry;
+use engine_core::rbm_pool::RbmEndpoint;
 use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
 use engine_core::{bind_listener, serve_until_asymmetric, EngineState};
@@ -111,6 +112,12 @@ struct Args {
     #[arg(long)]
     pubsub_jwks_json: Option<String>,
 
+    #[arg(long)]
+    pubsub_jwks_url: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    oauth_required: bool,
+
     #[arg(long, default_value_t = false)]
     enable_demo_endpoints: bool,
 
@@ -190,11 +197,12 @@ async fn main() -> anyhow::Result<()> {
         TelemetryCollector::noop()
     };
 
-    let rbm_addr: SocketAddr = args
-        .rbm_addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("failed to resolve rbm_addr: {}", args.rbm_addr))?;
+    let rbm_endpoint = RbmEndpoint::parse(&args.rbm_addr)?;
+    let rbm_addr: SocketAddr = format!("{}:{}", rbm_endpoint.host, rbm_endpoint.port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .unwrap_or_else(|| "127.0.0.1:8081".parse().unwrap());
     let smpp_addr: Option<SocketAddr> = match args.smpp_addr {
         Some(ref s) => Some(
             s.to_socket_addrs()?
@@ -230,6 +238,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("using default development --hmac-secret; set a strong secret in production");
     }
     let oauth = Arc::new(OAuthTokenManager::from_env());
+    if args.oauth_required && !oauth.has_credentials_configured() {
+        anyhow::bail!(
+            "invalid configuration: --oauth-required set but no RBM_ACCESS_TOKEN, RBM_CREDENTIALS_FILE, or RBM_CREDENTIALS_JSON configured"
+        );
+    }
     let oidc_verifier = if let Some(ref aud) = args.pubsub_oidc_audience {
         let cfg = match args.pubsub_oidc_service_account {
             Some(ref email) => OidcConfig::for_google_service_account(aud.clone(), email.clone()),
@@ -241,19 +254,34 @@ async fn main() -> anyhow::Result<()> {
                 OidcConfig::for_google(aud.clone())
             }
         };
-        let verifier = OidcVerifier::new(cfg);
+        let verifier = Arc::new(OidcVerifier::new(cfg));
         if let Some(ref jwks) = args.pubsub_jwks_json {
             let loaded = verifier.load_jwks_json(jwks)?;
             if loaded == 0 {
                 anyhow::bail!("pubsub_jwks_json loaded 0 valid >=2048-bit RS256 keys");
             }
             tracing::info!(audience = %aud, keys = loaded, "loaded Cloud Pub/Sub OIDC JWKS");
+            if let Some(ref url) = args.pubsub_jwks_url {
+                OidcVerifier::spawn_jwks_refresh_loop(
+                    Arc::clone(&verifier),
+                    url.clone(),
+                    Duration::from_secs(3600),
+                );
+            }
+        } else if let Some(ref url) = args.pubsub_jwks_url {
+            let loaded = verifier.refresh_from_url(url).await?;
+            tracing::info!(audience = %aud, url = %url, keys = loaded, "fetched Cloud Pub/Sub OIDC JWKS over HTTPS");
+            OidcVerifier::spawn_jwks_refresh_loop(
+                Arc::clone(&verifier),
+                url.clone(),
+                Duration::from_secs(3600),
+            );
         } else {
             anyhow::bail!(
-                "invalid configuration: --pubsub-oidc-audience requires --pubsub-jwks-json"
+                "invalid configuration: --pubsub-oidc-audience requires --pubsub-jwks-json or --pubsub-jwks-url"
             );
         }
-        Some(Arc::new(verifier))
+        Some(verifier)
     } else {
         None
     };
@@ -286,7 +314,9 @@ async fn main() -> anyhow::Result<()> {
                 max_segment_bytes: wal_max_segment_bytes,
             },
             rbm_addr,
+            rbm_endpoint: Some(rbm_endpoint.clone()),
             rbm_pool_size: args.rbm_pool_size,
+            oauth: Some(Arc::clone(&oauth)),
             smpp_addr,
             rcs_timeout: Duration::from_millis(args.rcs_timeout_ms),
             telemetry: Some(Arc::clone(&telemetry)),
@@ -377,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
     state.callback_dispatcher = callback_dispatcher;
     state.fallback_dispatcher = fallback_dispatcher;
     state.oauth = oauth;
+    state.oauth_required = args.oauth_required;
     state.oidc_verifier = oidc_verifier;
     state.capability_cache = capability_cache;
     state.telemetry = telemetry;

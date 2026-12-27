@@ -193,6 +193,43 @@ pub fn sign_hmac_sha512(secret: &[u8], payload: &[u8]) -> String {
     hex_encode_64(&result)
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_msisdn_from_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1/phones/")?;
+    let seg = rest.split('/').next()?;
+    if seg.is_empty() {
+        return None;
+    }
+    Some(percent_decode(seg))
+}
+
 fn extract_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a str> {
     let pos = data.windows(key.len()).position(|w| w == key)?;
     let mut i = pos + key.len();
@@ -478,11 +515,12 @@ async fn handle_request(
                 .body(Full::new(Bytes::from_static(br#"{"status":"REVOKED"}"#)))
                 .unwrap())
         }
-        (&Method::POST, _) => {
+        (&Method::POST, path) => {
+            let path_msisdn = extract_msisdn_from_path(path);
             let query_msg_id = req.uri().query().and_then(|q| {
                 q.split('&').find_map(|kv| {
                     let (k, v) = kv.split_once('=')?;
-                    (k == "messageId" && !v.is_empty()).then(|| v.to_string())
+                    (k == "messageId" && !v.is_empty()).then(|| percent_decode(v))
                 })
             });
             let header_msg_id = query_msg_id.or_else(|| {
@@ -520,9 +558,9 @@ async fn handle_request(
                     .unwrap());
             }
 
-            let msisdn = extract_json_str(&body_bytes, b"\"msisdn\"")
-                .unwrap_or("unknown")
-                .to_string();
+            let msisdn = path_msisdn
+                .or_else(|| extract_json_str(&body_bytes, b"\"msisdn\"").map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
             let msg_id = header_msg_id
                 .or_else(|| extract_json_str(&body_bytes, b"\"id\"").map(|s| s.to_string()))
                 .unwrap_or_else(|| "msg-0".to_string());

@@ -158,7 +158,9 @@ async fn auth_rich_payload_pubsub_optout_and_client_callback_end_to_end() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 2,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,
@@ -425,7 +427,9 @@ async fn wal_replay_recovers_unfinished_messages_on_worker_boot() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 1,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,

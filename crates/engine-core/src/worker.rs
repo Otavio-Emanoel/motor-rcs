@@ -35,8 +35,9 @@ use crate::fsm::{
     rcs_payload_to_sms_text, MessageEntry, MessageState, TenantInflightPermit, WebhookOutcome,
 };
 use crate::idempotency::RotatingIdempotencyFilter;
+use crate::oauth::OAuthTokenManager;
 use crate::phone::{self, OptOutRegistry};
-use crate::rbm_pool::{RbmClientPool, RbmOutcome};
+use crate::rbm_pool::{RbmClientPool, RbmEndpoint, RbmOutcome};
 use crate::ring::LockFreeRingBuffer;
 use crate::sms_encoding::encode_sms_segments;
 use crate::telemetry::{TelemetryCollector, TelemetryEvent};
@@ -299,7 +300,9 @@ pub struct WorkerConfig {
     pub wal_dir: PathBuf,
     pub wal_config: WalConfig,
     pub rbm_addr: SocketAddr,
+    pub rbm_endpoint: Option<RbmEndpoint>,
     pub rbm_pool_size: usize,
+    pub oauth: Option<Arc<OAuthTokenManager>>,
     pub smpp_addr: Option<SocketAddr>,
     pub rcs_timeout: Duration,
     pub telemetry: Option<Arc<TelemetryCollector>>,
@@ -530,6 +533,7 @@ impl WorkerLocalState {
         msisdn: String,
         payload: Bytes,
         attempt: u32,
+        min_delay: Option<Duration>,
         archive_on_exhaust: bool,
     ) -> bool {
         let scheduled = self.dlq.push_with_options(
@@ -537,7 +541,7 @@ impl WorkerLocalState {
             msisdn,
             payload,
             attempt,
-            None,
+            min_delay,
             archive_on_exhaust,
         );
         if scheduled {
@@ -1064,7 +1068,15 @@ async fn run_worker_loop(
         }
     };
 
-    let rbm_pool = Rc::new(RbmClientPool::new(config.rbm_addr, config.rbm_pool_size));
+    let rbm_endpoint = config
+        .rbm_endpoint
+        .clone()
+        .unwrap_or_else(|| RbmEndpoint::from_socket_addr(config.rbm_addr));
+    let rbm_pool = Rc::new(RbmClientPool::with_endpoint(
+        rbm_endpoint,
+        config.rbm_pool_size,
+        config.oauth.clone(),
+    ));
     rbm_pool.warmup().await;
 
     let telemetry = config
@@ -1264,12 +1276,60 @@ async fn run_worker_loop(
                             st.trigger_fallback(&msg_id);
                             inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
                         }
-                        Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
+                        Ok(RbmOutcome::PermanentError(status)) => {
+                            m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                            let mut st = st_inner.borrow_mut();
+                            st.fail_message(
+                                &msg_id,
+                                &msisdn,
+                                Some(status),
+                                Some("rbm_permanent_error"),
+                            );
+                            inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        }
+                        Ok(RbmOutcome::RetryableError {
+                            status,
+                            retry_after_secs,
+                        }) => {
                             m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
                             let mut st = st_inner.borrow_mut();
                             st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
-                            if !st.push_dlq(msg_id.clone(), msisdn.clone(), payload, 0, true) {
-                                st.fail_message(&msg_id, &msisdn, Some(502), Some("rbm_dispatch_failed"));
+                            let min_delay = retry_after_secs.map(Duration::from_secs);
+                            if !st.push_dlq(
+                                msg_id.clone(),
+                                msisdn.clone(),
+                                payload,
+                                0,
+                                min_delay,
+                                true,
+                            ) {
+                                st.fail_message(
+                                    &msg_id,
+                                    &msisdn,
+                                    Some(status),
+                                    Some("rbm_dispatch_failed"),
+                                );
+                                inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                            let mut st = st_inner.borrow_mut();
+                            st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
+                            if !st.push_dlq(
+                                msg_id.clone(),
+                                msisdn.clone(),
+                                payload,
+                                0,
+                                None,
+                                true,
+                            ) {
+                                st.fail_message(
+                                    &msg_id,
+                                    &msisdn,
+                                    Some(502),
+                                    Some("rbm_dispatch_failed"),
+                                );
                                 inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
                             }
                         }
@@ -1339,7 +1399,7 @@ async fn run_worker_loop(
                                expired_ids: &mut Vec<String>,
                                dlq_ready: &mut Vec<DlqItem>,
                                ticks: &mut u64| {
-        let to_revoke: Vec<(String, String)> = {
+        let to_revoke: Vec<(String, String, Option<String>)> = {
             let mut st = local_state.borrow_mut();
             st.wheel.advance(elapsed, expired_ids);
             st.pop_dlq_ready(dlq_ready);
@@ -1347,20 +1407,25 @@ async fn run_worker_loop(
                 .drain(..)
                 .filter_map(|id| {
                     let msisdn = st.fsm.get(&id).map(|e| e.msisdn.clone())?;
-                    Some((id, msisdn))
+                    let agent_gw_id = st.get_msg_meta(&id).map(|m| m.agent_gw_id.clone());
+                    Some((id, msisdn, agent_gw_id))
                 })
                 .collect()
         };
 
         // Revoke timed-out RBM messages (DELETE .../agentMessages/{id}) before SMS fallback
         // so the handset does not receive both RCS and SMS.
-        for (id, msisdn) in to_revoke {
+        for (id, msisdn, agent_gw_id) in to_revoke {
             let pool = Rc::clone(&rbm_pool);
             let st_rev = Rc::clone(&local_state);
             let inf_rev = Arc::clone(&inflight);
             let m_rev = Arc::clone(&metrics);
             tokio::task::spawn_local(async move {
-                if pool.revoke(&msisdn, &id).await.unwrap_or(false) {
+                if pool
+                    .revoke_for_agent(&msisdn, &id, agent_gw_id.as_deref())
+                    .await
+                    .unwrap_or(false)
+                {
                     m_rev.rbm_revokes_sent.fetch_add(1, Ordering::Relaxed);
                 }
                 let mut st = st_rev.borrow_mut();
@@ -1376,14 +1441,25 @@ async fn run_worker_loop(
             let m_dlq = Arc::clone(&metrics);
             let inf_dlq = Arc::clone(&inflight);
             tokio::task::spawn_local(async move {
-                let still_pending = st_dlq.borrow().fsm.get(&item.msg_id).is_some_and(|e| {
-                    e.state == MessageState::Queued || e.state == MessageState::SentRcs
-                });
+                let (still_pending, agent_gw_id) = {
+                    let st = st_dlq.borrow();
+                    let pending = st.fsm.get(&item.msg_id).is_some_and(|e| {
+                        e.state == MessageState::Queued || e.state == MessageState::SentRcs
+                    });
+                    let gw = st.get_msg_meta(&item.msg_id).map(|m| m.agent_gw_id.clone());
+                    (pending, gw)
+                };
                 if !still_pending {
                     return;
                 }
                 match pool
-                    .dispatch(&item.msg_id, &item.msisdn, item.payload.clone(), ttl_secs)
+                    .dispatch_for_agent(
+                        &item.msg_id,
+                        &item.msisdn,
+                        agent_gw_id.as_deref(),
+                        item.payload.clone(),
+                        ttl_secs,
+                    )
                     .await
                 {
                     Ok(RbmOutcome::Accepted) => {
@@ -1408,13 +1484,42 @@ async fn run_worker_loop(
                         st.trigger_fallback(&item.msg_id);
                         inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
                     }
-                    Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
+                    Ok(RbmOutcome::PermanentError(status)) => {
+                        m_dlq.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                        let mut st = st_dlq.borrow_mut();
+                        st.fail_message(
+                            &item.msg_id,
+                            &item.msisdn,
+                            Some(status),
+                            Some("rbm_permanent_error"),
+                        );
+                        inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(RbmOutcome::RetryableError {
+                        retry_after_secs, ..
+                    }) => {
+                        let mut st = st_dlq.borrow_mut();
+                        let min_delay = retry_after_secs.map(Duration::from_secs);
+                        if !st.push_dlq(
+                            item.msg_id.clone(),
+                            item.msisdn.clone(),
+                            item.payload,
+                            item.attempt,
+                            min_delay,
+                            false,
+                        ) {
+                            st.trigger_fallback(&item.msg_id);
+                            inf_dlq.store(st.fsm.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
                         let mut st = st_dlq.borrow_mut();
                         if !st.push_dlq(
                             item.msg_id.clone(),
                             item.msisdn.clone(),
                             item.payload,
                             item.attempt,
+                            None,
                             false,
                         ) {
                             st.trigger_fallback(&item.msg_id);
@@ -1909,6 +2014,7 @@ async fn run_worker_loop(
                             ba.complete(true);
                         }
 
+                        let agent_gw_id = meta.as_ref().map(|m| m.agent_gw_id.clone());
                         let known_no_rcs = {
                             let mut st = st_rc.borrow_mut();
                             let seg_idx = st.wal.active_segment_index();
@@ -1953,7 +2059,16 @@ async fn run_worker_loop(
                         let inf_rbm = Arc::clone(&inf);
                         let st_inner = Rc::clone(&st_rc);
                         tokio::task::spawn_local(async move {
-                            match pool.dispatch(&msg_id, &msisdn, payload.clone(), ttl_secs).await {
+                            match pool
+                                .dispatch_for_agent(
+                                    &msg_id,
+                                    &msisdn,
+                                    agent_gw_id.as_deref(),
+                                    payload.clone(),
+                                    ttl_secs,
+                                )
+                                .await
+                            {
                                 Ok(RbmOutcome::Accepted) => {
                                     m_rbm.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
                                     let mut st = st_inner.borrow_mut();
@@ -1986,7 +2101,43 @@ async fn run_worker_loop(
                                     st.trigger_fallback(&msg_id);
                                     inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
                                 }
-                                Ok(RbmOutcome::RetryableError(_)) | Err(_) => {
+                                Ok(RbmOutcome::PermanentError(status)) => {
+                                    m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                                    let mut st = st_inner.borrow_mut();
+                                    st.fail_message(
+                                        &msg_id,
+                                        &msisdn,
+                                        Some(status),
+                                        Some("rbm_permanent_error"),
+                                    );
+                                    inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                }
+                                Ok(RbmOutcome::RetryableError {
+                                    status,
+                                    retry_after_secs,
+                                }) => {
+                                    m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
+                                    let mut st = st_inner.borrow_mut();
+                                    st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
+                                    let min_delay = retry_after_secs.map(Duration::from_secs);
+                                    if !st.push_dlq(
+                                        msg_id.clone(),
+                                        msisdn.clone(),
+                                        payload,
+                                        0,
+                                        min_delay,
+                                        true,
+                                    ) {
+                                        st.fail_message(
+                                            &msg_id,
+                                            &msisdn,
+                                            Some(status),
+                                            Some("rbm_dispatch_failed"),
+                                        );
+                                        inf_rbm.store(st.fsm.len() as u64, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(_) => {
                                     m_rbm.rbm_errors.fetch_add(1, Ordering::Relaxed);
                                     let mut st = st_inner.borrow_mut();
                                     st.metrics.dlq_enqueued.fetch_add(1, Ordering::Relaxed);
@@ -1995,6 +2146,7 @@ async fn run_worker_loop(
                                         msisdn.clone(),
                                         payload,
                                         0,
+                                        None,
                                         true,
                                     ) {
                                         st.fail_message(

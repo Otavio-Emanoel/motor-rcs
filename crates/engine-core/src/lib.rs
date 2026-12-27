@@ -22,6 +22,7 @@ pub mod ring;
 pub mod routing;
 pub mod sms_encoding;
 pub mod telemetry;
+pub mod tls;
 pub mod worker;
 
 use std::cell::RefCell;
@@ -724,11 +725,8 @@ fn parse_rich_send(
                 format!("invalid_canonical_message: {e}"),
             )
         })?;
-        let mut translated = rbm_payload::translate_to_rbm(msg_id, &canonical)
+        let translated = rbm_payload::translate_to_rbm(msg_id, &canonical)
             .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-        if let Some(obj) = translated.as_object_mut() {
-            obj.insert("msisdn".to_string(), serde_json::json!(msisdn));
-        }
         let payload_bytes = serde_json::to_vec(&translated)
             .map(Bytes::from)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize_error: {e}")))?;
@@ -760,13 +758,26 @@ fn parse_rich_send(
         let bt = billing::classify_message(false, inferred_type, text_len, has_suggestions);
         (payload_bytes, bt, is_plain_text, text_len)
     } else {
-        let text_len = v
+        let text = v
             .get("text")
             .and_then(serde_json::Value::as_str)
-            .map(|t| t.chars().count())
-            .unwrap_or(0);
+            .unwrap_or("");
+        let text_len = text.chars().count();
+        let canonical = CanonicalMessage {
+            text: Some(text.to_string()),
+            ttl: v
+                .get("ttl")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+            ..Default::default()
+        };
+        let translated = rbm_payload::translate_to_rbm(msg_id, &canonical)
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+        let payload_bytes = serde_json::to_vec(&translated)
+            .map(Bytes::from)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize_error: {e}")))?;
         let bt = billing::classify_message(false, "text", text_len, false);
-        (raw.clone(), bt, true, text_len)
+        (payload_bytes, bt, true, text_len)
     };
 
     let meta = Box::new(SendMessageMeta {
@@ -1703,7 +1714,12 @@ async fn handle_http(
                     let Some(msisdn_bytes) = scan.msisdn else {
                         continue;
                     };
-                    let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                    let msisdn = if phone::is_already_e164_normalized(msisdn_bytes) {
+                        String::from_utf8_lossy(msisdn_bytes).into_owned()
+                    } else {
+                        let raw_s = String::from_utf8_lossy(msisdn_bytes);
+                        phone::normalize_msisdn_br(&raw_s).unwrap_or_else(|| raw_s.into_owned())
+                    };
                     if check_optouts && state.optouts.is_opted_out_for(default_account, &msisdn) {
                         state.metrics.optout_blocked.fetch_add(1, Ordering::Relaxed);
                         continue;
@@ -1712,7 +1728,7 @@ async fn handle_http(
                         let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
                         format!("msg-{seq}")
                     });
-                    let worker_idx = worker_id_for_msisdn(msisdn_bytes, num_workers);
+                    let worker_idx = worker_id_for_msisdn(msisdn.as_bytes(), num_workers);
                     // Copy line bytes so individual FSM entries do not pin the multi-MB batch buffer.
                     per_worker[worker_idx].push(BatchMessage {
                         msg_id,
@@ -1978,7 +1994,12 @@ async fn handle_http(
                         ));
                     }
                 };
-                let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
+                let msisdn = if phone::is_already_e164_normalized(msisdn_bytes) {
+                    String::from_utf8_lossy(msisdn_bytes).into_owned()
+                } else {
+                    let raw_s = String::from_utf8_lossy(msisdn_bytes);
+                    phone::normalize_msisdn_br(&raw_s).unwrap_or_else(|| raw_s.into_owned())
+                };
                 let msg_id = scan
                     .id
                     .map(str::to_string)
@@ -2305,7 +2326,9 @@ mod tests {
                     ..Default::default()
                 },
                 rbm_addr,
+                rbm_endpoint: None,
                 rbm_pool_size: 2,
+                oauth: None,
                 smpp_addr: None,
                 rcs_timeout: Duration::from_secs(30),
                 telemetry: None,

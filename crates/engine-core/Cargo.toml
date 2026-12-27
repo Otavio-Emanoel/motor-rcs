@@ -22,6 +22,9 @@ uuid = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 rsa = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 sqlx = { workspace = true }
 dashmap = { workspace = true }
 hdrhistogram = { workspace = true }

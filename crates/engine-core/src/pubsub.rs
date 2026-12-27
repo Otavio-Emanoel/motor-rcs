@@ -74,22 +74,25 @@ pub enum ParsedRbmEvent {
     Ignored,
 }
 
-/// Fast byte-slice check for a Pub/Sub push envelope (`"message"` and `"data"`).
+/// Fast byte-slice check for a Pub/Sub push envelope (`"message": { ... "data": ... }`).
 pub fn is_pubsub_envelope(raw: &[u8]) -> bool {
-    contains_subslice(raw, br#""message""#) && contains_subslice(raw, br#""data""#)
+    extract_message_object_slice(raw)
+        .is_some_and(|msg_slice| contains_subslice(msg_slice, br#""data""#))
 }
 
 /// Parses an RBM webhook payload delivered either as a Pub/Sub push envelope
 /// or as a direct JSON webhook object. Uses a zero-alloc stack-buffer fast path
-/// for common unescaped Pub/Sub events and plain-text messages.
+/// for common unescaped Pub/Sub events and plain-text messages while honoring
+/// `message.attributes.type`.
 pub fn parse_rbm_webhook(raw: &[u8]) -> Result<ParsedRbmEvent, WebhookParseError> {
-    if let Some(data_b64) = extract_raw_json_str(raw, br#""data""#) {
-        if !contains_subslice(data_b64, b"\\") && contains_subslice(raw, br#""message""#) {
-            let mut stack_buf = [0u8; 512];
-            if data_b64.len() <= 680 {
+    if let Some(msg_slice) = extract_message_object_slice(raw) {
+        if let Some(data_b64) = extract_raw_json_str(msg_slice, br#""data""#) {
+            if !contains_subslice(data_b64, b"\\") && data_b64.len() <= 680 {
+                let attr_type = extract_attributes_type(msg_slice);
+                let mut stack_buf = [0u8; 512];
                 if let Ok(n) = BASE64_STANDARD.decode_slice(data_b64, &mut stack_buf) {
                     let inner = &stack_buf[..n];
-                    if let Some(ev) = try_parse_inner_fast(inner) {
+                    if let Some(ev) = try_parse_inner_fast(inner, attr_type) {
                         return Ok(ev);
                     }
                 }
@@ -150,7 +153,67 @@ fn extract_raw_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 }
 
 #[inline]
-fn try_parse_inner_fast(inner: &[u8]) -> Option<ParsedRbmEvent> {
+fn extract_object_slice<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= data.len() || data[i] != b'{' {
+        return None;
+    }
+    let start = i;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < data.len() {
+        let b = data[i];
+        if in_str {
+            if b == b'\\' && i + 1 < data.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&data[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn extract_message_object_slice(raw: &[u8]) -> Option<&[u8]> {
+    extract_object_slice(raw, br#""message""#)
+}
+
+#[inline]
+fn extract_attributes_type(msg_slice: &[u8]) -> Option<&str> {
+    let attrs = extract_object_slice(msg_slice, br#""attributes""#)?;
+    let val = extract_raw_json_str(attrs, br#""type""#)?;
+    std::str::from_utf8(val).ok()
+}
+
+#[inline]
+fn try_parse_inner_fast(inner: &[u8], attr_type: Option<&str>) -> Option<ParsedRbmEvent> {
     if contains_subslice(inner, b"\\")
         || contains_subslice(inner, br#""suggestionResponse""#)
         || contains_subslice(inner, br#""userFile""#)
@@ -188,6 +251,10 @@ fn try_parse_inner_fast(inner: &[u8]) -> Option<ParsedRbmEvent> {
             b"UNSUBSCRIBE" => Some(ParsedRbmEvent::Unsubscribed { msisdn }),
             _ => None,
         };
+    }
+
+    if matches!(attr_type, Some("event") | Some("server_event")) {
+        return Some(ParsedRbmEvent::Ignored);
     }
 
     if let Some(text_bytes) = extract_raw_json_str(inner, br#""text""#) {
@@ -698,6 +765,33 @@ mod tests {
                 msisdn: "+5511999990001".into(),
                 agent_id: Some("ag-1".into()),
                 text: Some("oi tudo bem".into()),
+                file_url: None,
+                file_mime: None,
+                location_query: None,
+            }
+        );
+
+        // Event attribute with inner text field must be ignored, not misclassified as UserMessage.
+        let ev_with_text = BASE64_STANDARD.encode(
+            br#"{"senderPhoneNumber":"+5511999990001","text":"server notice"}"#,
+        );
+        let env_ev = format!(
+            r#"{{"message":{{"data":"{ev_with_text}","attributes":{{"type":"server_event"}}}}}}"#
+        );
+        assert_eq!(
+            parse_rbm_webhook(env_ev.as_bytes()).unwrap(),
+            ParsedRbmEvent::Ignored
+        );
+
+        // Direct webhook mentioning "message" and "data" in text must NOT be misclassified as Pub/Sub.
+        let direct_tricky = br#"{"eventType":"USER_MESSAGE","msisdn":"+5511999990001","text":"see message and data"}"#;
+        assert!(!is_pubsub_envelope(direct_tricky));
+        assert_eq!(
+            parse_rbm_webhook(direct_tricky).unwrap(),
+            ParsedRbmEvent::UserMessage {
+                msisdn: "+5511999990001".into(),
+                agent_id: None,
+                text: Some("see message and data".into()),
                 file_url: None,
                 file_mime: None,
                 location_query: None,

@@ -5,6 +5,7 @@ use std::fmt;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -14,6 +15,12 @@ const MAX_TEXT_CHARS: usize = 3072;
 const MAX_CARD_TITLE_CHARS: usize = 200;
 const MAX_CARD_DESCRIPTION_CHARS: usize = 2000;
 const MAX_COPY_TEXT_CHARS: usize = 1024;
+const MAX_SUGGESTION_TEXT_CHARS: usize = 25;
+const MAX_POSTBACK_BYTES: usize = 2048;
+const MAX_CARD_SUGGESTIONS: usize = 4;
+const MAX_TOP_LEVEL_SUGGESTIONS: usize = 11;
+const MIN_CAROUSEL_CARDS: usize = 2;
+const MAX_CAROUSEL_CARDS: usize = 10;
 
 /// Validation error returned when translating a [`CanonicalMessage`] to RBM JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,8 +29,16 @@ pub enum PayloadValidationError {
     TextTooLong { len: usize, max: usize },
     TitleTooLong { len: usize, max: usize },
     DescriptionTooLong { len: usize, max: usize },
+    SuggestionTextTooLong { len: usize, max: usize },
+    PostbackTooLong { len: usize, max: usize },
+    TooManySuggestions {
+        count: usize,
+        max: usize,
+        context: &'static str,
+    },
     InvalidUrlScheme { field: &'static str, url: String },
     EmptyCarousel,
+    InvalidCarouselSize { count: usize, min: usize, max: usize },
     InvalidCopyText { reason: &'static str },
     MissingField { field: &'static str },
 }
@@ -44,10 +59,34 @@ impl fmt::Display for PayloadValidationError {
                     "card description length {len} exceeds maximum of {max} characters"
                 )
             }
+            Self::SuggestionTextTooLong { len, max } => {
+                write!(
+                    f,
+                    "suggestion label length {len} exceeds Google RBM maximum of {max} characters"
+                )
+            }
+            Self::PostbackTooLong { len, max } => {
+                write!(
+                    f,
+                    "suggestion postbackData size {len} bytes exceeds Google RBM maximum of {max} bytes"
+                )
+            }
+            Self::TooManySuggestions { count, max, context } => {
+                write!(
+                    f,
+                    "{context} has {count} suggestions, exceeding Google RBM maximum of {max}"
+                )
+            }
             Self::InvalidUrlScheme { field, url } => {
                 write!(f, "invalid URL scheme for {field}: {url:?} (expected http:// or https://)")
             }
-            Self::EmptyCarousel => write!(f, "carousel must contain at least one card"),
+            Self::EmptyCarousel => write!(f, "carousel must contain between 2 and 10 cards"),
+            Self::InvalidCarouselSize { count, min, max } => {
+                write!(
+                    f,
+                    "carousel has {count} cards; Google RBM requires between {min} and {max} cards"
+                )
+            }
             Self::InvalidCopyText { reason } => write!(f, "invalid copy action text: {reason}"),
             Self::MissingField { field } => write!(f, "missing required field: {field}"),
         }
@@ -89,6 +128,9 @@ pub struct MediaSpec {
     pub mime_type: Option<String>,
     #[serde(default)]
     pub height: Option<String>,
+    /// Opt-in RBM `forceRefresh` flag (defaults to `false` so Google RBM caches media).
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 /// Rich card specification (standalone or carousel item).
@@ -346,7 +388,12 @@ pub fn translate_to_rbm(
     }
 
     if let Some(suggestions) = &canonical.suggestions {
-        let translated = translate_suggestions(msg_id, suggestions)?;
+        let translated = translate_suggestions(
+            msg_id,
+            suggestions,
+            MAX_TOP_LEVEL_SUGGESTIONS,
+            "message",
+        )?;
         if !translated.is_empty() {
             content.insert("suggestions".into(), Value::Array(translated));
         }
@@ -442,7 +489,7 @@ fn build_content_info(field: &'static str, media: &MediaSpec) -> Result<Value, P
     validate_http_url(field, &media.url)?;
     Ok(json!({
         "fileUrl": media.url.trim(),
-        "forceRefresh": true,
+        "forceRefresh": media.force_refresh,
     }))
 }
 
@@ -479,7 +526,8 @@ fn build_card_content(
     }
 
     if let Some(suggestions) = &card.suggestions {
-        let translated = translate_suggestions(msg_id, suggestions)?;
+        let translated =
+            translate_suggestions(msg_id, suggestions, MAX_CARD_SUGGESTIONS, "card")?;
         if !translated.is_empty() {
             card_content.insert("suggestions".into(), Value::Array(translated));
         }
@@ -507,6 +555,13 @@ fn build_carousel(msg_id: &str, carousel: &CarouselSpec) -> Result<Value, Payloa
     if carousel.cards.is_empty() {
         return Err(PayloadValidationError::EmptyCarousel);
     }
+    if carousel.cards.len() < MIN_CAROUSEL_CARDS || carousel.cards.len() > MAX_CAROUSEL_CARDS {
+        return Err(PayloadValidationError::InvalidCarouselSize {
+            count: carousel.cards.len(),
+            min: MIN_CAROUSEL_CARDS,
+            max: MAX_CAROUSEL_CARDS,
+        });
+    }
 
     let mut card_contents = Vec::with_capacity(carousel.cards.len());
     for card in &carousel.cards {
@@ -521,11 +576,33 @@ fn build_carousel(msg_id: &str, carousel: &CarouselSpec) -> Result<Value, Payloa
     }))
 }
 
+fn validate_suggestion_fields(
+    label: &str,
+    postback: &str,
+) -> Result<(), PayloadValidationError> {
+    let label_len = label.chars().count();
+    if label_len > MAX_SUGGESTION_TEXT_CHARS {
+        return Err(PayloadValidationError::SuggestionTextTooLong {
+            len: label_len,
+            max: MAX_SUGGESTION_TEXT_CHARS,
+        });
+    }
+    if postback.len() > MAX_POSTBACK_BYTES {
+        return Err(PayloadValidationError::PostbackTooLong {
+            len: postback.len(),
+            max: MAX_POSTBACK_BYTES,
+        });
+    }
+    Ok(())
+}
+
 fn translate_suggestions(
     msg_id: &str,
     suggestions: &[SuggestionSpec],
+    max_suggestions: usize,
+    context: &'static str,
 ) -> Result<Vec<Value>, PayloadValidationError> {
-    let mut out = Vec::with_capacity(suggestions.len());
+    let mut out = Vec::with_capacity(suggestions.len().min(max_suggestions));
 
     for s in suggestions {
         let kind = s.btn_type.trim().to_ascii_lowercase();
@@ -536,6 +613,7 @@ fn translate_suggestions(
                     tracing::warn!("skipping reply suggestion with empty text");
                     continue;
                 }
+                validate_suggestion_fields(label, label)?;
                 out.push(json!({
                     "reply": {
                         "text": label,
@@ -553,6 +631,7 @@ fn translate_suggestions(
                     .filter(|l| !l.is_empty())
                     .unwrap_or(url);
                 let postback = encode_click_postback("url", label, msg_id);
+                validate_suggestion_fields(label, &postback)?;
                 let open_browser = s
                     .open_in
                     .as_deref()
@@ -597,6 +676,7 @@ fn translate_suggestions(
                     raw_label.trim().to_string()
                 };
                 let postback = encode_click_postback("dial", &label, msg_id);
+                validate_suggestion_fields(&label, &postback)?;
 
                 out.push(json!({
                     "action": {
@@ -622,6 +702,7 @@ fn translate_suggestions(
                     .filter(|l| !l.is_empty())
                     .unwrap_or(query);
                 let postback = encode_click_postback("location", label, msg_id);
+                validate_suggestion_fields(label, &postback)?;
 
                 out.push(json!({
                     "action": {
@@ -654,6 +735,7 @@ fn translate_suggestions(
                     .filter(|l| !l.is_empty())
                     .unwrap_or(fallback_label);
                 let postback = encode_click_postback("event", label, msg_id);
+                validate_suggestion_fields(label, &postback)?;
 
                 let mut event_obj = Map::new();
                 event_obj.insert("startTime".into(), json!(start_time));
@@ -693,6 +775,7 @@ fn translate_suggestions(
                     .filter(|l| !l.is_empty())
                     .unwrap_or("Copy");
                 let postback = encode_click_postback("copy", label, msg_id);
+                validate_suggestion_fields(label, &postback)?;
 
                 out.push(json!({
                     "action": {
@@ -712,7 +795,118 @@ fn translate_suggestions(
         }
     }
 
+    if out.len() > max_suggestions {
+        return Err(PayloadValidationError::TooManySuggestions {
+            count: out.len(),
+            max: max_suggestions,
+            context,
+        });
+    }
+
     Ok(out)
+}
+
+/// Ensures an outbound RBM dispatch payload strictly conforms to Google RBM v1
+/// (`{"contentMessage": ..., "ttl": "<secs>s"}`) without client-only envelope fields
+/// (`msisdn`, `webhook`, `priority`, `fallback_*`).
+pub fn prepare_rbm_dispatch_body(payload: &Bytes, default_ttl_secs: Option<u64>) -> Bytes {
+    let raw = payload.as_ref();
+    let has_content_msg = raw.windows(16).any(|w| w == br#""contentMessage""#);
+    if has_content_msg {
+        let Some(secs) = default_ttl_secs.filter(|&s| s > 0) else {
+            return payload.clone();
+        };
+        if raw.windows(5).any(|w| w == br#""ttl""#) {
+            return payload.clone();
+        }
+        // Inject top-level "ttl":"<secs>s" before the closing brace without full re-parse.
+        if let Some(close_pos) = raw.iter().rposition(|&b| b == b'}') {
+            let mut out = Vec::with_capacity(raw.len() + 24);
+            out.extend_from_slice(&raw[..close_pos]);
+            out.extend_from_slice(br#","ttl":""#);
+            out.extend_from_slice(secs.to_string().as_bytes());
+            out.extend_from_slice(br#"s"}"#);
+            return Bytes::from(out);
+        }
+        return payload.clone();
+    }
+
+    // Fast path for simple unescaped JSON payloads `{"msisdn":"...","text":"..."}`.
+    if !raw.contains(&b'\\') {
+        if let Some(text_slice) = extract_simple_text_value(raw) {
+            let mut out = Vec::with_capacity(text_slice.len() + 48);
+            out.extend_from_slice(br#"{"contentMessage":{"text":""#);
+            out.extend_from_slice(text_slice);
+            if let Some(secs) = default_ttl_secs.filter(|&s| s > 0) {
+                out.extend_from_slice(br#""},"ttl":""#);
+                out.extend_from_slice(secs.to_string().as_bytes());
+                out.extend_from_slice(br#"s"}"#);
+            } else {
+                out.extend_from_slice(br#""}}"#);
+            }
+            return Bytes::from(out);
+        }
+    }
+
+    // General JSON fallback (escaped strings, nested fields).
+    if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+        if let Some(obj) = v.as_object() {
+            if let Some(cm) = obj.get("contentMessage") {
+                let mut root = Map::new();
+                root.insert("contentMessage".into(), cm.clone());
+                if let Some(ttl) = obj.get("ttl") {
+                    root.insert("ttl".into(), ttl.clone());
+                } else if let Some(secs) = default_ttl_secs.filter(|&s| s > 0) {
+                    root.insert("ttl".into(), json!(format!("{secs}s")));
+                }
+                if let Ok(vec) = serde_json::to_vec(&Value::Object(root)) {
+                    return Bytes::from(vec);
+                }
+            } else if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                let mut root = Map::new();
+                root.insert("contentMessage".into(), json!({ "text": text }));
+                if let Some(ttl) = obj.get("ttl").and_then(Value::as_str) {
+                    root.insert("ttl".into(), json!(ttl));
+                } else if let Some(secs) = default_ttl_secs.filter(|&s| s > 0) {
+                    root.insert("ttl".into(), json!(format!("{secs}s")));
+                }
+                if let Ok(vec) = serde_json::to_vec(&Value::Object(root)) {
+                    return Bytes::from(vec);
+                }
+            }
+        }
+    }
+
+    payload.clone()
+}
+
+#[inline]
+fn extract_simple_text_value(raw: &[u8]) -> Option<&[u8]> {
+    let key = br#""text""#;
+    let pos = raw.windows(key.len()).position(|w| w == key)?;
+    let mut i = pos + key.len();
+    while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= raw.len() || raw[i] != b':' {
+        return None;
+    }
+    i += 1;
+    while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    if i >= raw.len() || raw[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < raw.len() && raw[i] != b'"' {
+        i += 1;
+    }
+    if i >= raw.len() {
+        return None;
+    }
+    Some(&raw[start..i])
 }
 
 #[cfg(test)]
@@ -779,6 +973,7 @@ mod tests {
                 url: "https://example.com/image.png".to_string(),
                 mime_type: Some("image/png".to_string()),
                 height: Some("TALL".to_string()),
+                force_refresh: false,
             }),
             ..Default::default()
         };
@@ -787,7 +982,21 @@ mod tests {
             out["contentMessage"]["contentInfo"]["fileUrl"],
             "https://example.com/image.png"
         );
-        assert_eq!(out["contentMessage"]["contentInfo"]["forceRefresh"], true);
+        assert_eq!(out["contentMessage"]["contentInfo"]["forceRefresh"], false);
+
+        let opt_in = CanonicalMessage {
+            media: Some(MediaSpec {
+                url: "https://example.com/image.png".to_string(),
+                force_refresh: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let out_refresh = translate_to_rbm("m2b", &opt_in).expect("valid opt-in forceRefresh");
+        assert_eq!(
+            out_refresh["contentMessage"]["contentInfo"]["forceRefresh"],
+            true
+        );
 
         let bad = CanonicalMessage {
             media: Some(MediaSpec {
@@ -814,6 +1023,7 @@ mod tests {
                     url: "https://example.com/banner.jpg".to_string(),
                     mime_type: None,
                     height: Some("SHORT".to_string()),
+                    force_refresh: false,
                 }),
                 suggestions: None,
             }),
@@ -1045,5 +1255,129 @@ mod tests {
         ] {
             assert!(scan_fast_message(rich).is_rich, "expected rich: {}", String::from_utf8_lossy(rich));
         }
+    }
+
+    #[test]
+    fn enforces_google_rbm_v1_strict_caps_and_wraps_dispatch_body() {
+        // 1-card carousel rejected (Google RBM requires 2..=10)
+        let one_card = CanonicalMessage {
+            carousel: Some(CarouselSpec {
+                card_width: None,
+                cards: vec![CardSpec {
+                    title: Some("Only one".into()),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_to_rbm("c1", &one_card),
+            Err(PayloadValidationError::InvalidCarouselSize {
+                count: 1,
+                min: 2,
+                max: 10,
+            })
+        );
+
+        // 11-card carousel rejected
+        let eleven_cards = CanonicalMessage {
+            carousel: Some(CarouselSpec {
+                card_width: None,
+                cards: (0..11)
+                    .map(|i| CardSpec {
+                        title: Some(format!("Card {i}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_to_rbm("c11", &eleven_cards),
+            Err(PayloadValidationError::InvalidCarouselSize {
+                count: 11,
+                min: 2,
+                max: 10,
+            })
+        );
+
+        // Suggestion label > 25 chars rejected
+        let long_chip = CanonicalMessage {
+            text: Some("Hi".into()),
+            suggestions: Some(vec![SuggestionSpec {
+                btn_type: "reply".into(),
+                text: Some("a".repeat(26)),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_to_rbm("s1", &long_chip),
+            Err(PayloadValidationError::SuggestionTextTooLong { len: 26, max: 25 })
+        );
+
+        // Card > 4 suggestions rejected
+        let five_card_sugs = CanonicalMessage {
+            card: Some(CardSpec {
+                title: Some("Title".into()),
+                suggestions: Some(
+                    (0..5)
+                        .map(|i| SuggestionSpec {
+                            btn_type: "reply".into(),
+                            text: Some(format!("Opt {i}")),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_to_rbm("cs5", &five_card_sugs),
+            Err(PayloadValidationError::TooManySuggestions {
+                count: 5,
+                max: 4,
+                context: "card",
+            })
+        );
+
+        // Top-level > 11 suggestions rejected
+        let twelve_sugs = CanonicalMessage {
+            text: Some("Pick".into()),
+            suggestions: Some(
+                (0..12)
+                    .map(|i| SuggestionSpec {
+                        btn_type: "reply".into(),
+                        text: Some(format!("Opt {i}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(
+            translate_to_rbm("ts12", &twelve_sugs),
+            Err(PayloadValidationError::TooManySuggestions {
+                count: 12,
+                max: 11,
+                context: "message",
+            })
+        );
+
+        // prepare_rbm_dispatch_body wraps simple JSON into strict RBM v1 + ttl
+        let simple = Bytes::from_static(r#"{"msisdn":"+5511999990001","text":"Olá RCS"}"#.as_bytes());
+        let wrapped = prepare_rbm_dispatch_body(&simple, Some(30));
+        let v: Value = serde_json::from_slice(&wrapped).unwrap();
+        assert_eq!(v["contentMessage"]["text"], "Olá RCS");
+        assert_eq!(v["ttl"], "30s");
+        assert!(v.get("msisdn").is_none());
+
+        // Injects ttl on already-translated contentMessage lacking ttl
+        let translated = Bytes::from_static(br#"{"contentMessage":{"text":"Already"}}"#);
+        let with_ttl = prepare_rbm_dispatch_body(&translated, Some(45));
+        let v2: Value = serde_json::from_slice(&with_ttl).unwrap();
+        assert_eq!(v2["contentMessage"]["text"], "Already");
+        assert_eq!(v2["ttl"], "45s");
     }
 }

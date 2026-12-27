@@ -3,16 +3,21 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use bytes::Bytes;
 use dashmap::DashMap;
+use hyper::Method;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, RsaPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+use crate::tls;
 
 const MAX_JWT_LEN: usize = 8_192;
 const MIN_RSA_MODULUS_BYTES: usize = 256; // 2048 bits
@@ -241,6 +246,49 @@ impl OidcVerifier {
     /// Returns the number of cached RSA public keys.
     pub fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Fetches a JWKS document over HTTP/HTTPS and atomically replaces the cached RSA keys.
+    pub async fn refresh_from_url(&self, jwks_url: &str) -> anyhow::Result<usize> {
+        let (status, body) = tls::simple_https_request(
+            Method::GET,
+            jwks_url,
+            &[("accept", "application/json")],
+            Bytes::new(),
+            Duration::from_secs(10),
+        )
+        .await?;
+        if !status.is_success() {
+            anyhow::bail!("JWKS fetch failed with HTTP {} from {jwks_url}", status.as_u16());
+        }
+        let body_str = std::str::from_utf8(&body)
+            .map_err(|_| anyhow::anyhow!("JWKS response is not valid UTF-8"))?;
+        let count = self.load_jwks_json(body_str)?;
+        if count == 0 {
+            anyhow::bail!("JWKS from {jwks_url} contained 0 valid >=2048-bit RS256 keys");
+        }
+        Ok(count)
+    }
+
+    /// Spawns a background task that periodically refreshes Google's JWKS keys over HTTPS.
+    pub fn spawn_jwks_refresh_loop(verifier: Arc<Self>, jwks_url: String, interval: Duration) {
+        let interval = interval.max(Duration::from_secs(60));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match verifier.refresh_from_url(&jwks_url).await {
+                    Ok(n) => {
+                        tracing::info!(jwks_url = %jwks_url, keys = n, "refreshed OIDC JWKS keys");
+                    }
+                    Err(err) => {
+                        tracing::warn!(jwks_url = %jwks_url, error = %err, "failed to refresh OIDC JWKS keys");
+                    }
+                }
+            }
+        });
     }
 
     /// Extracts and validates an `Authorization: Bearer <jwt>` header against current wall time.

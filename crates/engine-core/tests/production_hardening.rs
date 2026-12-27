@@ -157,7 +157,9 @@ async fn revoke_before_fallback_and_negative_capability_cache_lifecycle() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 2,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_millis(120),
             telemetry: None,
@@ -369,7 +371,9 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 1,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,
@@ -426,7 +430,9 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 1,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,
@@ -575,7 +581,9 @@ async fn gsm7_and_ucs2_multipart_fallback_via_smpp() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 1,
+            oauth: None,
             smpp_addr: Some(smpp_addr),
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,
@@ -743,7 +751,9 @@ async fn credit_lease_enforces_402_and_oidc_ssrf_hmac_and_prometheus() {
                 ..Default::default()
             },
             rbm_addr,
+            rbm_endpoint: None,
             rbm_pool_size: 1,
+            oauth: None,
             smpp_addr: None,
             rcs_timeout: Duration::from_secs(5),
             telemetry: None,
