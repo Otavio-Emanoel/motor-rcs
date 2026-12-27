@@ -5,6 +5,7 @@ use std::fmt;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use memchr::memmem;
 use serde_json::Value;
 
 use crate::rbm_payload;
@@ -126,7 +127,7 @@ pub fn parse_rbm_webhook(raw: &[u8]) -> Result<ParsedRbmEvent, WebhookParseError
 
 #[inline]
 fn extract_raw_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let pos = memmem::find(data, key)?;
     let mut i = pos + key.len();
     while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -141,20 +142,14 @@ fn extract_raw_json_str<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     if i >= data.len() || data[i] != b'"' {
         return None;
     }
-    i += 1;
-    let start = i;
-    while i < data.len() && data[i] != b'"' {
-        i += 1;
-    }
-    if i >= data.len() {
-        return None;
-    }
-    Some(&data[start..i])
+    let start = i + 1;
+    let end_rel = memchr::memchr(b'"', &data[start..])?;
+    Some(&data[start..start + end_rel])
 }
 
 #[inline]
 fn extract_object_slice<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let pos = data.windows(key.len()).position(|w| w == key)?;
+    let pos = memmem::find(data, key)?;
     let mut i = pos + key.len();
     while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -278,11 +273,12 @@ fn try_parse_inner_fast(inner: &[u8], attr_type: Option<&str>) -> Option<ParsedR
     None
 }
 
+#[inline]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    memmem::find(haystack, needle).is_some()
 }
 
 fn extract_user_file(v: &Value) -> (Option<String>, Option<String>) {

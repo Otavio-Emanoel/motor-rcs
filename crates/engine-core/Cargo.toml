@@ -28,6 +28,8 @@ webpki-roots = { workspace = true }
 unicode-normalization = { workspace = true }
 unicode-segmentation = { workspace = true }
 mimalloc = { workspace = true }
+rustc-hash = { workspace = true }
+memchr = { workspace = true }
 sqlx = { workspace = true }
 dashmap = { workspace = true }
 hdrhistogram = { workspace = true }

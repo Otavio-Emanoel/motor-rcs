@@ -1,10 +1,12 @@
 //! Thread-local Token Bucket rate limiter per client without I/O or locks,
 //! with bounded bucket eviction to prevent memory exhaustion under spoofed client IDs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 use xxhash_rust::xxh3::xxh3_64;
+
+use crate::routing::{IdentityBuildHasher, U64Map};
 
 const MAX_RATE_BUCKETS: usize = 4_096;
 
@@ -44,7 +46,7 @@ impl TokenBucket {
 
 /// Bounded thread-local per-client rate limiter (zero locks, zero I/O).
 pub struct ThreadLocalRateLimiter {
-    buckets: HashMap<u64, TokenBucket>,
+    buckets: U64Map<TokenBucket>,
     order: VecDeque<u64>,
     max_buckets: usize,
     default_capacity: f64,
@@ -60,7 +62,7 @@ impl ThreadLocalRateLimiter {
     /// Creates a thread-local rate limiter with an explicit upper bound on tracked client buckets.
     pub fn with_max_buckets(capacity: f64, refill_per_sec: f64, max_buckets: usize) -> Self {
         Self {
-            buckets: HashMap::with_capacity(64),
+            buckets: U64Map::with_capacity_and_hasher(64, IdentityBuildHasher),
             order: VecDeque::with_capacity(64),
             max_buckets: max_buckets.max(1),
             default_capacity: capacity,

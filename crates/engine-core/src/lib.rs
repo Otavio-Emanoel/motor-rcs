@@ -65,7 +65,7 @@ use crate::phone::OptOutRegistry;
 use crate::pubsub::ParsedRbmEvent;
 use crate::rate_limit::ThreadLocalRateLimiter;
 use crate::rbm_payload::CanonicalMessage;
-use crate::routing::{extract_msisdn, worker_id_for_msisdn};
+use crate::routing::{extract_msisdn, worker_id_for_hash, worker_id_for_msisdn};
 use crate::telemetry::TelemetryCollector;
 use crate::worker::{
     monotonic_now_us, BatchMessage, ClickCommand, EngineMetrics, RbmWebhookEvent, SendMessageCmd,
@@ -1485,7 +1485,7 @@ async fn handle_http(
                     ));
                 };
                 let msisdn_hash = xxhash_rust::xxh3::xxh3_64(msisdn);
-                let worker_idx = (msisdn_hash as usize) % state.workers.len();
+                let worker_idx = worker_id_for_hash(msisdn_hash, state.workers.len());
                 if direct_event == Some("USER_MESSAGE") {
                     let text = extract_json_str(&body_bytes, b"\"text\"").map(str::to_string);
                     let agent_id = extract_json_str(&body_bytes, b"\"agentId\"").map(str::to_string);
@@ -1571,7 +1571,7 @@ async fn handle_http(
                     (0, 0)
                 } else {
                     let h = xxhash_rust::xxh3::xxh3_64(msisdn.as_bytes());
-                    (h, (h as usize) % state.workers.len())
+                    (h, worker_id_for_hash(h, state.workers.len()))
                 }
             };
 

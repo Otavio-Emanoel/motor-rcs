@@ -1,9 +1,10 @@
 //! Thread-local, lock-free conversation router attributing inbound user
 //! messages back to the exact outbound tenant context on shared agents.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::callback_dispatcher::WebhookTarget;
+use crate::routing::U64Map;
 
 /// Maximum number of recent outbound contexts retained per MSISDN hash.
 pub const MAX_HISTORY_PER_MSISDN: usize = 10;
@@ -25,7 +26,7 @@ pub struct OutboundContext {
 
 /// Bounded, single-threaded conversation ownership table keyed by `xxh3_64(msisdn)`.
 pub struct ConversationRouter {
-    entries: HashMap<u64, VecDeque<OutboundContext>>,
+    entries: U64Map<VecDeque<OutboundContext>>,
     order: VecDeque<u64>,
     max_numbers: usize,
     max_per_msisdn: usize,
@@ -46,7 +47,7 @@ impl ConversationRouter {
     /// Creates a router with explicit memory bounds.
     pub fn with_limits(max_numbers: usize, max_per_msisdn: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: U64Map::default(),
             order: VecDeque::new(),
             max_numbers,
             max_per_msisdn,

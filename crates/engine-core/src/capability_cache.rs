@@ -1,14 +1,17 @@
-//! Bounded negative RCS capability cache keyed by `xxh3_64(msisdn)`.
+//! Bounded negative RCS capability cache keyed by `xxh3_64(msisdn)` with
+//! `IdentityBuildHasher` (zero SipHash double-hashing) and a ~1ns empty-cache fast path.
 //!
 //! Caches numbers known not to support RCS (e.g. `404`/`422 NoRcs`) for a
 //! configurable TTL so subsequent sends skip the RBM round-trip and route
 //! directly to SMS fallback. Invalidated immediately when a handset shows RCS
 //! activity (`DELIVERED`, `READ`, or inbound `USER_MESSAGE`).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 use xxhash_rust::xxh3::xxh3_64;
+
+use crate::routing::IdentityBuildHasher;
 
 /// Default negative capability TTL: 24 hours.
 pub const DEFAULT_NEG_CAP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -18,7 +21,8 @@ pub const DEFAULT_NEG_CAP_MAX_ENTRIES: usize = 500_000;
 
 /// Lock-free bounded negative RCS capability cache.
 pub struct NegativeCapabilityCache {
-    entries: DashMap<u64, u64>,
+    entries: DashMap<u64, u64, IdentityBuildHasher>,
+    approx_len: AtomicUsize,
     ttl_ms: u64,
     max_entries: usize,
     pub hits: AtomicU64,
@@ -30,7 +34,11 @@ impl NegativeCapabilityCache {
     /// Creates a new negative capability cache.
     pub fn new(ttl_ms: u64, max_entries: usize) -> Self {
         Self {
-            entries: DashMap::with_capacity(max_entries.min(4_096)),
+            entries: DashMap::with_capacity_and_hasher(
+                max_entries.min(4_096),
+                IdentityBuildHasher,
+            ),
+            approx_len: AtomicUsize::new(0),
             ttl_ms: ttl_ms.max(1),
             max_entries: max_entries.max(1),
             hits: AtomicU64::new(0),
@@ -40,32 +48,67 @@ impl NegativeCapabilityCache {
     }
 
     /// Marks `msisdn` as unreachable on RCS until `now_ms + ttl_ms`.
+    #[inline]
     pub fn mark_no_rcs(&self, msisdn: &str, now_ms: u64) {
+        self.mark_no_rcs_hash(xxh3_64(msisdn.as_bytes()), now_ms);
+    }
+
+    /// Marks pre-hashed `msisdn_hash` as unreachable on RCS until `now_ms + ttl_ms`.
+    pub fn mark_no_rcs_hash(&self, key: u64, now_ms: u64) {
         if self.ttl_ms == 0 {
             return;
         }
-        let key = xxh3_64(msisdn.as_bytes());
         let expires_at = now_ms.saturating_add(self.ttl_ms);
 
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, expires_at);
+        if let Some(mut existing) = self.entries.get_mut(&key) {
+            *existing = expires_at;
             return;
         }
         if self.entries.len() >= self.max_entries {
-            // Best-effort prune of expired entries before declining new inserts.
             self.entries.retain(|_, exp| *exp > now_ms);
+            self.approx_len.store(self.entries.len(), Ordering::Relaxed);
             if self.entries.len() >= self.max_entries {
                 return;
             }
         }
-        self.entries.insert(key, expires_at);
-        self.inserts.fetch_add(1, Ordering::Relaxed);
+        if self.entries.insert(key, expires_at).is_none() {
+            self.approx_len.fetch_add(1, Ordering::Relaxed);
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Returns `true` if `msisdn` is currently cached as non-RCS, removing expired entries lazily.
     #[inline]
     pub fn is_known_no_rcs(&self, msisdn: &str, now_ms: u64) -> bool {
-        let key = xxh3_64(msisdn.as_bytes());
+        // Fast path (~1ns): skip hashing & shard lock entirely when cache is empty!
+        if self.approx_len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.is_known_no_rcs_hash(xxh3_64(msisdn.as_bytes()), now_ms)
+    }
+
+    #[inline]
+    fn dec_approx_len(&self) {
+        let mut cur = self.approx_len.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.approx_len.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Returns `true` if pre-hashed `key` is currently cached as non-RCS.
+    #[inline]
+    pub fn is_known_no_rcs_hash(&self, key: u64, now_ms: u64) -> bool {
+        if self.approx_len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let Some(entry) = self.entries.get(&key) else {
             return false;
         };
@@ -76,7 +119,9 @@ impl NegativeCapabilityCache {
             self.hits.fetch_add(1, Ordering::Relaxed);
             true
         } else {
-            self.entries.remove(&key);
+            if self.entries.remove(&key).is_some() {
+                self.dec_approx_len();
+            }
             false
         }
     }
@@ -84,9 +129,21 @@ impl NegativeCapabilityCache {
     /// Removes `msisdn` from the negative cache (e.g., on `DELIVERED`, `READ`, or `USER_MESSAGE`).
     #[inline]
     pub fn invalidate(&self, msisdn: &str) -> bool {
-        let key = xxh3_64(msisdn.as_bytes());
+        if self.approx_len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.invalidate_hash(xxh3_64(msisdn.as_bytes()))
+    }
+
+    /// Removes pre-hashed `key` from the negative cache.
+    #[inline]
+    pub fn invalidate_hash(&self, key: u64) -> bool {
+        if self.approx_len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let removed = self.entries.remove(&key).is_some();
         if removed {
+            self.dec_approx_len();
             self.invalidations.fetch_add(1, Ordering::Relaxed);
         }
         removed

@@ -7,6 +7,8 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::routing::FxBuildHasher;
+
 /// Opt-out audit record stored in [`OptOutRegistry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptOutRecord {
@@ -25,7 +27,7 @@ fn default_optout_account() -> String {
 /// with a global `"*"` wildcard scope for carrier/keyword auto-opt-outs.
 #[derive(Debug)]
 pub struct OptOutRegistry {
-    records: DashMap<(u64, u64), OptOutRecord>,
+    records: DashMap<(u64, u64), OptOutRecord, FxBuildHasher>,
 }
 
 const GLOBAL_OPTOUT_SCOPE: &str = "*";
@@ -40,7 +42,7 @@ impl OptOutRegistry {
     /// Creates an empty opt-out registry.
     pub fn new() -> Self {
         Self {
-            records: DashMap::new(),
+            records: DashMap::with_hasher(FxBuildHasher),
         }
     }
 

@@ -6,6 +6,7 @@ use std::fmt;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use bytes::Bytes;
+use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -223,8 +224,8 @@ pub struct FastMessageScan<'a> {
     pub is_rich: bool,
 }
 
-/// Single-pass scanner that checks for rich/extended keys while extracting
-/// `"msisdn"` and `"id"` for simple payloads (avoids 8 separate `windows()` scans).
+/// Single-pass SIMD-accelerated scanner that checks for rich/extended keys while extracting
+/// `"msisdn"` and `"id"` for simple payloads (jumps directly between quotes via `memchr`).
 #[inline]
 pub fn scan_fast_message(raw: &[u8]) -> FastMessageScan<'_> {
     let mut result = FastMessageScan::default();
@@ -232,18 +233,22 @@ pub fn scan_fast_message(raw: &[u8]) -> FastMessageScan<'_> {
     let mut i = 0usize;
 
     while i < len {
-        if raw[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let key_start = i + 1;
+        let Some(rel_q) = memchr::memchr(b'"', &raw[i..]) else {
+            break;
+        };
+        let key_start = i + rel_q + 1;
         let mut j = key_start;
-        while j < len && raw[j] != b'"' {
-            if raw[j] == b'\\' && j + 1 < len {
-                j += 2;
+        while j < len {
+            let Some(rel_end) = memchr::memchr2(b'"', b'\\', &raw[j..]) else {
+                j = len;
+                break;
+            };
+            j += rel_end;
+            if raw[j] == b'\\' {
+                j = (j + 2).min(len);
                 continue;
             }
-            j += 1;
+            break;
         }
         if j >= len {
             break;
@@ -274,12 +279,17 @@ pub fn scan_fast_message(raw: &[u8]) -> FastMessageScan<'_> {
         if i < len && raw[i] == b'"' {
             let val_start = i + 1;
             let mut v = val_start;
-            while v < len && raw[v] != b'"' {
-                if raw[v] == b'\\' && v + 1 < len {
-                    v += 2;
+            while v < len {
+                let Some(rel_end) = memchr::memchr2(b'"', b'\\', &raw[v..]) else {
+                    v = len;
+                    break;
+                };
+                v += rel_end;
+                if raw[v] == b'\\' {
+                    v = (v + 2).min(len);
                     continue;
                 }
-                v += 1;
+                break;
             }
             if v >= len {
                 break;
@@ -811,16 +821,16 @@ fn translate_suggestions(
 /// (`msisdn`, `webhook`, `priority`, `fallback_*`).
 pub fn prepare_rbm_dispatch_body(payload: &Bytes, default_ttl_secs: Option<u64>) -> Bytes {
     let raw = payload.as_ref();
-    let has_content_msg = raw.windows(16).any(|w| w == br#""contentMessage""#);
+    let has_content_msg = memmem::find(raw, br#""contentMessage""#).is_some();
     if has_content_msg {
         let Some(secs) = default_ttl_secs.filter(|&s| s > 0) else {
             return payload.clone();
         };
-        if raw.windows(5).any(|w| w == br#""ttl""#) {
+        if memmem::find(raw, br#""ttl""#).is_some() {
             return payload.clone();
         }
         // Inject top-level "ttl":"<secs>s" before the closing brace without full re-parse.
-        if let Some(close_pos) = raw.iter().rposition(|&b| b == b'}') {
+        if let Some(close_pos) = memchr::memrchr(b'}', raw) {
             let mut out = Vec::with_capacity(raw.len() + 24);
             out.extend_from_slice(&raw[..close_pos]);
             out.extend_from_slice(br#","ttl":""#);
@@ -832,7 +842,7 @@ pub fn prepare_rbm_dispatch_body(payload: &Bytes, default_ttl_secs: Option<u64>)
     }
 
     // Fast path for simple unescaped JSON payloads `{"msisdn":"...","text":"..."}`.
-    if !raw.contains(&b'\\') {
+    if memchr::memchr(b'\\', raw).is_none() {
         if let Some(text_slice) = extract_simple_text_value(raw) {
             let mut out = Vec::with_capacity(text_slice.len() + 48);
             out.extend_from_slice(br#"{"contentMessage":{"text":""#);
@@ -883,7 +893,7 @@ pub fn prepare_rbm_dispatch_body(payload: &Bytes, default_ttl_secs: Option<u64>)
 #[inline]
 fn extract_simple_text_value(raw: &[u8]) -> Option<&[u8]> {
     let key = br#""text""#;
-    let pos = raw.windows(key.len()).position(|w| w == key)?;
+    let pos = memmem::find(raw, key)?;
     let mut i = pos + key.len();
     while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -898,15 +908,9 @@ fn extract_simple_text_value(raw: &[u8]) -> Option<&[u8]> {
     if i >= raw.len() || raw[i] != b'"' {
         return None;
     }
-    i += 1;
-    let start = i;
-    while i < raw.len() && raw[i] != b'"' {
-        i += 1;
-    }
-    if i >= raw.len() {
-        return None;
-    }
-    Some(&raw[start..i])
+    let start = i + 1;
+    let end_rel = memchr::memchr(b'"', &raw[start..])?;
+    Some(&raw[start..start + end_rel])
 }
 
 #[cfg(test)]

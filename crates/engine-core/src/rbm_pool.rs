@@ -85,12 +85,51 @@ impl RbmEndpoint {
 
     /// Formats the request URI for HTTP/2: full `https://authority/path` when TLS is enabled,
     /// or origin-form `/path` for local plaintext h2c endpoints.
+    #[cfg(test)]
     fn request_uri(&self, path_and_query: &str) -> String {
         if self.use_tls {
             format!("https://{}{}", self.authority(), path_and_query)
         } else {
             path_and_query.to_string()
         }
+    }
+
+    /// Builds a dispatch URI directly into a single pre-sized String (1 alloc instead of 4).
+    fn build_dispatch_uri(&self, msisdn: &str, msg_id: &str) -> String {
+        let mut out = String::with_capacity(
+            (if self.use_tls { self.host.len() + 16 } else { 0 })
+                + 38
+                + msisdn.len()
+                + msg_id.len(),
+        );
+        if self.use_tls {
+            out.push_str("https://");
+            out.push_str(&self.authority());
+        }
+        out.push_str("/v1/phones/");
+        push_encoded_path_segment(&mut out, msisdn);
+        out.push_str("/agentMessages?messageId=");
+        push_encoded_query_value(&mut out, msg_id);
+        out
+    }
+
+    /// Builds a revoke URI directly into a single pre-sized String.
+    fn build_revoke_uri(&self, msisdn: &str, msg_id: &str) -> String {
+        let mut out = String::with_capacity(
+            (if self.use_tls { self.host.len() + 16 } else { 0 })
+                + 28
+                + msisdn.len()
+                + msg_id.len(),
+        );
+        if self.use_tls {
+            out.push_str("https://");
+            out.push_str(&self.authority());
+        }
+        out.push_str("/v1/phones/");
+        push_encoded_path_segment(&mut out, msisdn);
+        out.push_str("/agentMessages/");
+        push_encoded_path_segment(&mut out, msg_id);
+        out
     }
 }
 
@@ -310,10 +349,7 @@ impl RbmClientPool {
         payload: Bytes,
         ttl_secs: Option<u64>,
     ) -> anyhow::Result<RbmOutcome> {
-        let enc_msisdn = encode_path_segment(msisdn);
-        let enc_msg_id = encode_query_value(msg_id);
-        let path_and_query = format!("/v1/phones/{enc_msisdn}/agentMessages?messageId={enc_msg_id}");
-        let uri = self.endpoint.request_uri(&path_and_query);
+        let uri = self.endpoint.build_dispatch_uri(msisdn, msg_id);
         let rbm_body = rbm_payload::prepare_rbm_dispatch_body(&payload, ttl_secs);
 
         let bearer = self.resolve_bearer(agent_gw_id).await?;
@@ -366,10 +402,7 @@ impl RbmClientPool {
         msg_id: &str,
         agent_gw_id: Option<&str>,
     ) -> anyhow::Result<bool> {
-        let enc_msisdn = encode_path_segment(msisdn);
-        let enc_msg_id = encode_path_segment(msg_id);
-        let path = format!("/v1/phones/{enc_msisdn}/agentMessages/{enc_msg_id}");
-        let uri = self.endpoint.request_uri(&path);
+        let uri = self.endpoint.build_revoke_uri(msisdn, msg_id);
 
         let bearer = self.resolve_bearer(agent_gw_id).await.ok().flatten();
         let (mut status, _) = self
@@ -454,11 +487,9 @@ pub fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     raw.parse::<u64>().ok().map(|s| s.clamp(1, 300))
 }
 
-/// Percent-encodes unsafe bytes in a URI path segment while keeping RFC 3986 unreserved
-/// characters (`A-Z a-z 0-9 - . _ ~`) and `+` (valid `pchar` / Google RBM E.164 path style).
-pub fn encode_path_segment(input: &str) -> String {
+#[inline]
+fn push_encoded_path_segment(out: &mut String, input: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+') {
             out.push(b as char);
@@ -468,13 +499,11 @@ pub fn encode_path_segment(input: &str) -> String {
             out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
-    out
 }
 
-/// Percent-encodes unsafe bytes in a URI query parameter value (strictly unreserved chars only).
-pub fn encode_query_value(input: &str) -> String {
+#[inline]
+fn push_encoded_query_value(out: &mut String, input: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(b as char);
@@ -484,6 +513,20 @@ pub fn encode_query_value(input: &str) -> String {
             out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
+}
+
+/// Percent-encodes unsafe bytes in a URI path segment while keeping RFC 3986 unreserved
+/// characters (`A-Z a-z 0-9 - . _ ~`) and `+` (valid `pchar` / Google RBM E.164 path style).
+pub fn encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_encoded_path_segment(&mut out, input);
+    out
+}
+
+/// Percent-encodes unsafe bytes in a URI query parameter value (strictly unreserved chars only).
+pub fn encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    push_encoded_query_value(&mut out, input);
     out
 }
 

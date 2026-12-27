@@ -1,8 +1,8 @@
 //! Pinned Thread-per-Core worker executing a dedicated `current_thread` Tokio
 //! runtime, WAL shard, TimingWheel, FSM, DLQ, HTTP/2 RBM pool, and SMPP 3.4 client.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
@@ -40,6 +40,7 @@ use crate::oauth::OAuthTokenManager;
 use crate::phone::{self, OptOutRegistry};
 use crate::rbm_pool::{RbmClientPool, RbmEndpoint, RbmOutcome};
 use crate::ring::LockFreeRingBuffer;
+use crate::routing::{FxBuildHasher, FxHashMap, IdentityBuildHasher, U64Map};
 use crate::sms_encoding::encode_sms_segments;
 use crate::telemetry::{TelemetryCollector, TelemetryEvent};
 
@@ -532,23 +533,23 @@ fn now_epoch_ms() -> u64 {
 }
 
 struct WorkerLocalState {
-    fsm: HashMap<String, MessageEntry>,
+    fsm: FxHashMap<String, MessageEntry>,
     /// Bounded per-message metadata (only populated when `meta.is_some()`), with FIFO + post-DELIVERED TTL eviction.
-    msg_meta: HashMap<String, TrackedMeta>,
+    msg_meta: FxHashMap<String, TrackedMeta>,
     msg_meta_order: VecDeque<String>,
     max_tracked_meta: usize,
     /// Bounded 24h conversational window table (`xxh3_64(msisdn)` -> `expires_at_ms`).
     /// Separated from dispatch FSM so open sessions never block fallback/eviction.
-    conversations: HashMap<u64, u64>,
+    conversations: U64Map<u64>,
     conversations_order: VecDeque<u64>,
     max_conversations: usize,
     /// Thread-local conversation ownership table for multi-tenant inbound routing.
     conversation_router: ConversationRouter,
     /// Bounded reverse index (`xxh3_64(msisdn)` -> `msisdn`), populated only when `meta.is_some()`.
-    msisdn_by_hash: HashMap<u64, String>,
+    msisdn_by_hash: U64Map<String>,
     msisdn_order: VecDeque<u64>,
     /// Bounded correlation map (`smsc_msg_id` -> `SmsDlrContext`) for SMPP Delivery Receipts.
-    sms_dlr_map: HashMap<String, SmsDlrContext>,
+    sms_dlr_map: FxHashMap<String, SmsDlrContext>,
     sms_dlr_order: VecDeque<String>,
     recent_delivered_primary: BloomFilter,
     recent_delivered_secondary: BloomFilter,
@@ -782,10 +783,12 @@ impl WorkerLocalState {
         if (self.delivered_since_check & 1023) == 0
             && self.recent_delivered_rotated.elapsed() >= DELIVERED_BLOOM_ROTATE
         {
-            let fresh =
-                BloomFilter::with_false_pos(0.001).expected_items(DELIVERED_BLOOM_ITEMS);
-            self.recent_delivered_secondary =
-                std::mem::replace(&mut self.recent_delivered_primary, fresh);
+            // Zero-allocation Bloom rotation: clear & swap existing bitmaps instead of allocating ~450KB.
+            self.recent_delivered_secondary.clear();
+            std::mem::swap(
+                &mut self.recent_delivered_primary,
+                &mut self.recent_delivered_secondary,
+            );
             self.recent_delivered_rotated = Instant::now();
         }
         let h = xxh3_64(msg_id.as_bytes());
@@ -1465,20 +1468,20 @@ async fn run_worker_loop(
     let per_worker_router_cap = (MAX_ROUTER_NUMBERS_TOTAL / num_workers.max(1)).max(2_048);
 
     let local_state = Rc::new(RefCell::new(WorkerLocalState {
-        fsm: HashMap::with_capacity(8192),
-        msg_meta: HashMap::new(),
+        fsm: FxHashMap::with_capacity_and_hasher(8192, FxBuildHasher),
+        msg_meta: FxHashMap::default(),
         msg_meta_order: VecDeque::new(),
         max_tracked_meta: per_worker_meta_cap,
-        conversations: HashMap::with_capacity(8192),
+        conversations: U64Map::with_capacity_and_hasher(8192, IdentityBuildHasher),
         conversations_order: VecDeque::new(),
         max_conversations: per_worker_conv_cap,
         conversation_router: ConversationRouter::with_limits(
             per_worker_router_cap,
             MAX_HISTORY_PER_MSISDN,
         ),
-        msisdn_by_hash: HashMap::new(),
+        msisdn_by_hash: U64Map::default(),
         msisdn_order: VecDeque::new(),
-        sms_dlr_map: HashMap::new(),
+        sms_dlr_map: FxHashMap::default(),
         sms_dlr_order: VecDeque::new(),
         recent_delivered_primary: BloomFilter::with_false_pos(0.001)
             .expected_items(DELIVERED_BLOOM_ITEMS),
@@ -1763,36 +1766,35 @@ async fn run_worker_loop(
         idem_hash: Option<u128>,
         tenant_permit: Option<TenantInflightPermit>,
         wal_ack: Option<oneshot::Sender<Result<(), ()>>>,
-        batch_ack: Option<Arc<BatchAck>>,
+        batch_ack: Option<Rc<BatchAck>>,
     }
 
+    // Lock-free single-threaded batch completion tracker (zero atomics, zero mutex).
     struct BatchAck {
-        remaining: AtomicU64,
-        failed: AtomicBool,
-        tx: std::sync::Mutex<Option<oneshot::Sender<Result<(), ()>>>>,
+        remaining: Cell<usize>,
+        failed: Cell<bool>,
+        tx: Cell<Option<oneshot::Sender<Result<(), ()>>>>,
     }
 
     impl BatchAck {
-        fn new(count: usize, tx: oneshot::Sender<Result<(), ()>>) -> Arc<Self> {
-            Arc::new(Self {
-                remaining: AtomicU64::new(count as u64),
-                failed: AtomicBool::new(false),
-                tx: std::sync::Mutex::new(Some(tx)),
+        fn new(count: usize, tx: oneshot::Sender<Result<(), ()>>) -> Rc<Self> {
+            Rc::new(Self {
+                remaining: Cell::new(count),
+                failed: Cell::new(false),
+                tx: Cell::new(Some(tx)),
             })
         }
 
         #[inline]
         fn complete(&self, ok: bool) {
             if !ok {
-                self.failed.store(true, Ordering::Release);
+                self.failed.set(true);
             }
-            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                if let Some(tx) = self.tx.lock().unwrap().take() {
-                    let res = if self.failed.load(Ordering::Acquire) {
-                        Err(())
-                    } else {
-                        Ok(())
-                    };
+            let rem = self.remaining.get().saturating_sub(1);
+            self.remaining.set(rem);
+            if rem == 0 {
+                if let Some(tx) = self.tx.take() {
+                    let res = if self.failed.get() { Err(()) } else { Ok(()) };
                     let _ = tx.send(res);
                 }
             }
@@ -2048,7 +2050,7 @@ async fn run_worker_loop(
                             idem_hash: item.idem_hash,
                             tenant_permit: item.tenant_permit,
                             wal_ack: None,
-                            batch_ack: Some(Arc::clone(&ack)),
+                            batch_ack: Some(Rc::clone(&ack)),
                         });
                     }
                 }

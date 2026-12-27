@@ -49,6 +49,8 @@ webpki-roots = "0.26"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 mimalloc = { version = "0.1", default-features = false }
+rustc-hash = "2"
+memchr = "2"
 
 [profile.release]
 opt-level = 3
