@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -17,11 +17,16 @@ use hyper::body::Incoming;
 use hyper::client::conn::http2::{self as client_http2, SendRequest};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use sha2::Sha512;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+
+const WEBHOOK_DNS_TTL: Duration = Duration::from_secs(30);
+const WEBHOOK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_WEBHOOK_TASKS: usize = 2_048;
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -100,8 +105,9 @@ pub struct MockState {
     has_custom_numbers: AtomicBool,
     pub chaos: RwLock<Arc<ChaosConfig>>,
     hmac_template: RwLock<(String, HmacSha512)>,
-    resolved_webhook: RwLock<Option<(String, SocketAddr)>>,
+    resolved_webhook: RwLock<Option<(String, SocketAddr, Instant)>>,
     webhook_pool: Vec<Mutex<Option<SendRequest<Full<Bytes>>>>>,
+    webhook_sem: Arc<Semaphore>,
     rng_counter: AtomicU64,
 }
 
@@ -125,6 +131,7 @@ impl MockState {
             hmac_template: RwLock::new((secret_copy, tmpl)),
             resolved_webhook: RwLock::new(None),
             webhook_pool: pool,
+            webhook_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_TASKS)),
             rng_counter: AtomicU64::new(1),
         }
     }
@@ -153,14 +160,28 @@ impl MockState {
     }
 
     async fn resolve_webhook_target(&self, target_str: &str) -> Option<SocketAddr> {
-        if let Some((cached_str, addr)) = self.resolved_webhook.read().unwrap().as_ref() {
-            if cached_str == target_str {
+        let now = Instant::now();
+        if let Some((cached_str, addr, expires_at)) = self.resolved_webhook.read().unwrap().as_ref()
+        {
+            if cached_str == target_str && *expires_at > now {
                 return Some(*addr);
             }
         }
-        let addr = tokio::net::lookup_host(target_str).await.ok()?.next()?;
-        *self.resolved_webhook.write().unwrap() = Some((target_str.to_string(), addr));
+        let addr = tokio::time::timeout(
+            WEBHOOK_CONNECT_TIMEOUT,
+            tokio::net::lookup_host(target_str),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .next()?;
+        *self.resolved_webhook.write().unwrap() =
+            Some((target_str.to_string(), addr, Instant::now() + WEBHOOK_DNS_TTL));
         Some(addr)
+    }
+
+    fn invalidate_webhook_dns(&self) {
+        *self.resolved_webhook.write().unwrap() = None;
     }
 
     fn next_unit_f64(&self) -> f64 {
@@ -337,34 +358,44 @@ async fn dispatch_webhook(
     let body_bytes = build_webhook_body(msg_id, msisdn, event_type, pubsub_envelope);
     let sig = state.sign_with_cache(secret, &body_bytes);
 
-    let slot_idx = (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % state.webhook_pool.len();
-    let mut sender = {
-        let mut slot = state.webhook_pool[slot_idx].lock().await;
-        let need_conn = match slot.as_ref() {
-            Some(s) => s.is_closed(),
-            None => true,
-        };
-        if need_conn {
-            if let Ok(s) = connect_h2(target).await {
-                *slot = Some(s);
-            }
-        }
+    let slot_idx =
+        (state.rng_counter.fetch_add(1, Ordering::Relaxed) as usize) % state.webhook_pool.len();
+    // Never hold pool mutex across async TCP/H2 connect.
+    let existing = {
+        let slot = state.webhook_pool[slot_idx].lock().await;
         match slot.as_ref() {
-            Some(s) => s.clone(),
-            None => return,
+            Some(s) if !s.is_closed() => Some(s.clone()),
+            _ => None,
         }
+    };
+    let mut sender = match existing {
+        Some(s) => s,
+        None => match connect_h2(target).await {
+            Ok(fresh) => {
+                *state.webhook_pool[slot_idx].lock().await = Some(fresh.clone());
+                fresh
+            }
+            Err(_) => {
+                state.invalidate_webhook_dns();
+                return;
+            }
+        },
     };
 
     if sender.ready().await.is_err() {
-        if let Ok(fresh) = connect_h2(target).await {
-            let mut slot = state.webhook_pool[slot_idx].lock().await;
-            *slot = Some(fresh.clone());
-            sender = fresh;
-            if sender.ready().await.is_err() {
+        match connect_h2(target).await {
+            Ok(fresh) => {
+                *state.webhook_pool[slot_idx].lock().await = Some(fresh.clone());
+                sender = fresh;
+                if sender.ready().await.is_err() {
+                    state.invalidate_webhook_dns();
+                    return;
+                }
+            }
+            Err(_) => {
+                state.invalidate_webhook_dns();
                 return;
             }
-        } else {
-            return;
         }
     }
 
@@ -376,21 +407,36 @@ async fn dispatch_webhook(
         .body(Full::new(body_bytes))
         .unwrap();
 
-    if let Ok(resp) = sender.send_request(req).await {
-        let mut b = resp.into_body();
-        while let Some(Ok(_)) = b.frame().await {}
-        state.webhooks_sent.fetch_add(1, Ordering::Relaxed);
+    match tokio::time::timeout(WEBHOOK_REQUEST_TIMEOUT, sender.send_request(req)).await {
+        Ok(Ok(resp)) => {
+            let mut b = resp.into_body();
+            while let Some(Ok(_)) = b.frame().await {}
+            state.webhooks_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            *state.webhook_pool[slot_idx].lock().await = None;
+            state.invalidate_webhook_dns();
+        }
     }
 }
 
 async fn connect_h2(target: SocketAddr) -> anyhow::Result<SendRequest<Full<Bytes>>> {
-    let stream = TcpStream::connect(target).await?;
+    let stream = tokio::time::timeout(WEBHOOK_CONNECT_TIMEOUT, TcpStream::connect(target))
+        .await
+        .map_err(|_| anyhow::anyhow!("webhook connect timeout"))??;
     stream.set_nodelay(true)?;
-    let (sender, conn) = client_http2::Builder::new(TokioExecutor::new())
-        .initial_stream_window_size(1024 * 1024)
-        .initial_connection_window_size(8 * 1024 * 1024)
-        .handshake(TokioIo::new(stream))
-        .await?;
+    let (sender, conn) = tokio::time::timeout(
+        WEBHOOK_CONNECT_TIMEOUT,
+        client_http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .initial_stream_window_size(1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("webhook h2 handshake timeout"))??;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -600,27 +646,27 @@ async fn handle_request(
                     && state.next_unit_f64() < chaos.ttl_revoke_rate;
 
                 if ttl_revoked {
-                    let st = Arc::clone(&state);
-                    let chaos_ref = Arc::clone(&chaos);
-                    let target_ref = target.clone();
-                    tokio::spawn(async move {
-                        dispatch_webhook(
-                            st,
-                            &target_ref,
-                            &chaos_ref.hmac_secret,
-                            &msg_id,
-                            &msisdn,
-                            "TTL_EXPIRATION_REVOKED",
-                            chaos_ref.pubsub_envelope,
-                        )
-                        .await;
-                    });
+                    if let Ok(permit) = Arc::clone(&state.webhook_sem).try_acquire_owned() {
+                        let st = Arc::clone(&state);
+                        let chaos_ref = Arc::clone(&chaos);
+                        let target_ref = target.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            dispatch_webhook(
+                                st,
+                                &target_ref,
+                                &chaos_ref.hmac_secret,
+                                &msg_id,
+                                &msisdn,
+                                "TTL_EXPIRATION_REVOKED",
+                                chaos_ref.pubsub_envelope,
+                            )
+                            .await;
+                        });
+                    }
                 } else if !is_offline && ack_roll >= chaos.drop_ack_rate {
                     let is_late = ack_roll < chaos.drop_ack_rate + chaos.late_ack_rate;
                     let delay_ms = if is_late { chaos.late_ack_delay_ms } else { 0 };
-                    let st = Arc::clone(&state);
-                    let chaos_ref = Arc::clone(&chaos);
-                    let target_ref = target.clone();
                     let send_read = if chaos.send_read_receipt {
                         true
                     } else if chaos.read_rate > 0.0 {
@@ -638,59 +684,53 @@ async fn handle_request(
                     let send_reply = reply_roll < chaos.reply_rate;
                     let send_multi_reply = reply_roll < chaos.multi_reply_rate;
 
-                    tokio::spawn(async move {
-                        if delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        }
-                        let use_pubsub = chaos_ref.pubsub_envelope;
-                        dispatch_webhook(
-                            Arc::clone(&st),
-                            &target_ref,
-                            &chaos_ref.hmac_secret,
-                            &msg_id,
-                            &msisdn,
-                            "DELIVERED",
-                            use_pubsub,
-                        )
-                        .await;
-                        if send_read && !is_late {
+                    if let Ok(permit) = Arc::clone(&state.webhook_sem).try_acquire_owned() {
+                        let st = Arc::clone(&state);
+                        let chaos_ref = Arc::clone(&chaos);
+                        let target_ref = target.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            let use_pubsub = chaos_ref.pubsub_envelope;
                             dispatch_webhook(
                                 Arc::clone(&st),
                                 &target_ref,
                                 &chaos_ref.hmac_secret,
                                 &msg_id,
                                 &msisdn,
-                                "READ",
+                                "DELIVERED",
                                 use_pubsub,
                             )
                             .await;
-                        }
-                        if send_click && !is_late {
-                            dispatch_webhook(
-                                Arc::clone(&st),
-                                &target_ref,
-                                &chaos_ref.hmac_secret,
-                                &msg_id,
-                                &msisdn,
-                                "CLICK",
-                                use_pubsub,
-                            )
-                            .await;
-                        }
-                        if send_reply && !is_late {
-                            dispatch_webhook(
-                                Arc::clone(&st),
-                                &target_ref,
-                                &chaos_ref.hmac_secret,
-                                &msg_id,
-                                &msisdn,
-                                "USER_MESSAGE",
-                                use_pubsub,
-                            )
-                            .await;
-                            if send_multi_reply {
+                            if send_read && !is_late {
                                 dispatch_webhook(
-                                    st,
+                                    Arc::clone(&st),
+                                    &target_ref,
+                                    &chaos_ref.hmac_secret,
+                                    &msg_id,
+                                    &msisdn,
+                                    "READ",
+                                    use_pubsub,
+                                )
+                                .await;
+                            }
+                            if send_click && !is_late {
+                                dispatch_webhook(
+                                    Arc::clone(&st),
+                                    &target_ref,
+                                    &chaos_ref.hmac_secret,
+                                    &msg_id,
+                                    &msisdn,
+                                    "CLICK",
+                                    use_pubsub,
+                                )
+                                .await;
+                            }
+                            if send_reply && !is_late {
+                                dispatch_webhook(
+                                    Arc::clone(&st),
                                     &target_ref,
                                     &chaos_ref.hmac_secret,
                                     &msg_id,
@@ -699,27 +739,42 @@ async fn handle_request(
                                     use_pubsub,
                                 )
                                 .await;
+                                if send_multi_reply {
+                                    dispatch_webhook(
+                                        st,
+                                        &target_ref,
+                                        &chaos_ref.hmac_secret,
+                                        &msg_id,
+                                        &msisdn,
+                                        "USER_MESSAGE",
+                                        use_pubsub,
+                                    )
+                                    .await;
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 } else if is_offline && chaos.late_ack_rate > 0.0 && ack_roll < chaos.late_ack_rate {
-                    let st = Arc::clone(&state);
-                    let chaos_ref = Arc::clone(&chaos);
-                    let target_ref = target.clone();
-                    let delay_ms = chaos.late_ack_delay_ms;
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        dispatch_webhook(
-                            st,
-                            &target_ref,
-                            &chaos_ref.hmac_secret,
-                            &msg_id,
-                            &msisdn,
-                            "DELIVERED",
-                            chaos_ref.pubsub_envelope,
-                        )
-                        .await;
-                    });
+                    if let Ok(permit) = Arc::clone(&state.webhook_sem).try_acquire_owned() {
+                        let st = Arc::clone(&state);
+                        let chaos_ref = Arc::clone(&chaos);
+                        let target_ref = target.clone();
+                        let delay_ms = chaos.late_ack_delay_ms;
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            dispatch_webhook(
+                                st,
+                                &target_ref,
+                                &chaos_ref.hmac_secret,
+                                &msg_id,
+                                &msisdn,
+                                "DELIVERED",
+                                chaos_ref.pubsub_envelope,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
 

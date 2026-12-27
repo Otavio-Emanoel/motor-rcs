@@ -1,5 +1,6 @@
-//! High-throughput HTTP/2 synthetic load generator with `hdrhistogram`
-//! latency reporting (p50, p95, p99, p99.9) and sustained TPS metrics.
+//! High-throughput HTTP/2 synthetic load generator with open-loop pacing,
+//! shared per-connection H2 reconnect coordination, 10s request timeout,
+//! post-warmup exact message counting, and `hdrhistogram` latency reporting.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,8 +14,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::{self, SendRequest};
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
+use tokio::sync::{Mutex, RwLock};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser, Debug)]
 #[command(name = "loadgen", about = "HTTP/2 Synthetic Load Generator")]
@@ -34,11 +39,11 @@ struct Args {
     #[arg(long, default_value_t = 16)]
     streams_per_conn: usize,
 
-    /// Optional target TPS across all workers (0 = saturated / max speed).
+    /// Optional target message TPS across all workers (0 = saturated / max speed).
     #[arg(long, default_value_t = 0)]
     target_tps: u64,
 
-    /// Optional exact number of messages to send (0 = use duration_secs).
+    /// Optional exact number of post-warmup messages to send (0 = use duration_secs).
     #[arg(long, default_value_t = 0)]
     total_messages: u64,
 
@@ -168,18 +173,75 @@ fn build_batch_pool_with_options(
         .collect()
 }
 
+/// Computes open-loop inter-request interval per worker task accounting for `batch_size`.
+fn compute_pacing_interval(target_tps: u64, batch_size: usize, total_tasks: usize) -> Option<Duration> {
+    if target_tps == 0 {
+        return None;
+    }
+    let reqs_per_sec = (target_tps as f64 / batch_size.max(1) as f64).max(1.0);
+    let nanos_per_task = (1_000_000_000.0 * total_tasks.max(1) as f64) / reqs_per_sec;
+    Some(Duration::from_nanos(nanos_per_task.max(1.0) as u64))
+}
+
 async fn connect_h2(target: SocketAddr) -> anyhow::Result<SendRequest<Full<Bytes>>> {
-    let stream = TcpStream::connect(target).await?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+        .await
+        .map_err(|_| anyhow::anyhow!("connect timeout"))??;
     stream.set_nodelay(true)?;
-    let (sender, conn) = http2::Builder::new(TokioExecutor::new())
-        .initial_stream_window_size(1024 * 1024)
-        .initial_connection_window_size(8 * 1024 * 1024)
-        .handshake(TokioIo::new(stream))
-        .await?;
+    let (sender, conn) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(20))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .initial_stream_window_size(1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("h2 handshake timeout"))??;
     tokio::spawn(async move {
         let _ = conn.await;
     });
     Ok(sender)
+}
+
+/// Coordinates HTTP/2 reconnects across all sibling streams sharing a connection slot
+/// so a disconnect triggers 1 reconnect instead of `streams_per_conn` simultaneous dials.
+struct SharedH2Conn {
+    target: SocketAddr,
+    sender: RwLock<SendRequest<Full<Bytes>>>,
+    reconnect_lock: Mutex<()>,
+}
+
+impl SharedH2Conn {
+    async fn connect(target: SocketAddr) -> anyhow::Result<Self> {
+        let sender = connect_h2(target).await?;
+        Ok(Self {
+            target,
+            sender: RwLock::new(sender),
+            reconnect_lock: Mutex::new(()),
+        })
+    }
+
+    async fn get_ready(&self) -> anyhow::Result<SendRequest<Full<Bytes>>> {
+        let mut s = self.sender.read().await.clone();
+        if !s.is_closed() && s.ready().await.is_ok() {
+            return Ok(s);
+        }
+
+        let _guard = self.reconnect_lock.lock().await;
+        // Double-check after acquiring reconnect lock: another stream may have already reconnected.
+        let mut latest = self.sender.read().await.clone();
+        if !latest.is_closed() && latest.ready().await.is_ok() {
+            return Ok(latest);
+        }
+
+        let mut fresh = connect_h2(self.target).await?;
+        fresh.ready().await?;
+        *self.sender.write().await = fresh.clone();
+        Ok(fresh)
+    }
 }
 
 struct WorkerStats {
@@ -216,38 +278,33 @@ async fn main() -> anyhow::Result<()> {
         build_payload_pool_with_options(2048, args.num_phones, rich_card, webhook_url.as_deref())
     });
 
-    let total_tasks = args.connections * args.streams_per_conn;
-    let pacing_interval = if args.target_tps > 0 {
-        Some(Duration::from_nanos(
-            (1_000_000_000u64 * total_tasks as u64) / args.target_tps.max(1),
-        ))
-    } else {
-        None
-    };
+    let total_tasks = (args.connections * args.streams_per_conn).max(1);
+    let pacing_interval = compute_pacing_interval(args.target_tps, batch_size, total_tasks);
 
     println!(
         "Starting loadgen -> {} | uri={} batch={} conns={} streams/conn={} (total_in_flight={}) warmup={}s duration={}s target_tps={}",
         args.target, uri, batch_size, args.connections, args.streams_per_conn, total_tasks, args.warmup_secs, args.duration_secs, args.target_tps
     );
 
-    let mut senders = Vec::with_capacity(args.connections);
+    let mut shared_conns = Vec::with_capacity(args.connections);
     for _ in 0..args.connections {
-        senders.push(connect_h2(args.target).await?);
+        shared_conns.push(Arc::new(SharedH2Conn::connect(args.target).await?));
     }
 
     let recording = Arc::new(AtomicBool::new(args.warmup_secs == 0));
     let stop = Arc::new(AtomicBool::new(false));
     let seq_counter = Arc::new(AtomicU64::new(0));
+    let recorded_messages = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::with_capacity(total_tasks);
-    for (conn_idx, sender) in senders.into_iter().enumerate() {
+    for (conn_idx, shared_conn) in shared_conns.into_iter().enumerate() {
         for stream_idx in 0..args.streams_per_conn {
-            let mut sender = sender.clone();
+            let shared_conn = Arc::clone(&shared_conn);
             let payloads = Arc::clone(&payloads);
             let recording = Arc::clone(&recording);
             let stop = Arc::clone(&stop);
             let seq_counter = Arc::clone(&seq_counter);
-            let target = args.target;
+            let recorded_messages = Arc::clone(&recorded_messages);
             let api_key = api_key.clone();
             let webhook_url = Arc::clone(&webhook_url);
 
@@ -257,18 +314,32 @@ async fn main() -> anyhow::Result<()> {
                 let mut ok_count = 0u64;
                 let mut err_count = 0u64;
                 let mut local_idx = conn_idx * 131 + stream_idx;
+                let mut next_tick = tokio::time::Instant::now();
 
                 while !stop.load(Ordering::Relaxed) {
                     if let Some(interval) = pacing_interval {
-                        tokio::time::sleep(interval).await;
+                        // Open-loop schedule anchored to ideal arrival time (resets if >1s behind).
+                        let now = tokio::time::Instant::now();
+                        if next_tick > now {
+                            tokio::time::sleep_until(next_tick).await;
+                        } else if now.duration_since(next_tick) > Duration::from_secs(1) {
+                            next_tick = now;
+                        }
+                        next_tick += interval;
                     }
 
                     local_idx = local_idx.wrapping_add(1);
-                    let seq = seq_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
-                    if args.total_messages > 0 && seq >= args.total_messages {
-                        stop.store(true, Ordering::Release);
-                        break;
+                    let is_rec_pre = recording.load(Ordering::Acquire);
+                    if args.total_messages > 0 && is_rec_pre {
+                        let claimed =
+                            recorded_messages.fetch_add(batch_size as u64, Ordering::Relaxed);
+                        if claimed >= args.total_messages {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
                     }
+
+                    let seq = seq_counter.fetch_add(batch_size as u64, Ordering::Relaxed);
                     let payload = if args.num_phones > 2048 {
                         if batch_size > 1 {
                             let cap = if rich_card {
@@ -306,24 +377,16 @@ async fn main() -> anyhow::Result<()> {
                         payloads[local_idx % payloads.len()].clone()
                     };
 
-                    if sender.ready().await.is_err() {
-                        match connect_h2(target).await {
-                            Ok(fresh) => sender = fresh,
-                            Err(_) => {
-                                if recording.load(Ordering::Relaxed) {
-                                    err_count += 1;
-                                }
-                                tokio::time::sleep(Duration::from_millis(5)).await;
-                                continue;
-                            }
-                        }
-                        if sender.ready().await.is_err() {
+                    let mut sender = match shared_conn.get_ready().await {
+                        Ok(s) => s,
+                        Err(_) => {
                             if recording.load(Ordering::Relaxed) {
-                                err_count += 1;
+                                err_count += batch_size as u64;
                             }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                             continue;
                         }
-                    }
+                    };
 
                     let mut req_builder = Request::builder()
                         .method(Method::POST)
@@ -345,18 +408,22 @@ async fn main() -> anyhow::Result<()> {
                     let req = req_builder.body(Full::new(payload)).unwrap();
 
                     let t0 = Instant::now();
-                    let res = sender.send_request(req).await;
+                    let res = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let resp = sender.send_request(req).await?;
+                        let status = resp.status();
+                        let mut body = resp.into_body();
+                        while let Some(frame) = body.frame().await {
+                            if frame.is_err() {
+                                break;
+                            }
+                        }
+                        Ok::<StatusCode, hyper::Error>(status)
+                    })
+                    .await;
                     let is_rec = recording.load(Ordering::Relaxed);
 
                     match res {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let mut body = resp.into_body();
-                            while let Some(frame) = body.frame().await {
-                                if frame.is_err() {
-                                    break;
-                                }
-                            }
+                        Ok(Ok(status)) => {
                             let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
                             if is_rec {
                                 if status == StatusCode::ACCEPTED {
@@ -367,7 +434,7 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             if is_rec {
                                 err_count += batch_size as u64;
                             }
@@ -428,6 +495,14 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_loop_pacing_accounts_for_batch_size() {
+        // 10_000 msg/s with batch_size=10 across 10 tasks => 1000 req/s => 100 req/s/task => 10ms interval
+        let iv = compute_pacing_interval(10_000, 10, 10).unwrap();
+        assert_eq!(iv, Duration::from_millis(10));
+        assert!(compute_pacing_interval(0, 1, 16).is_none());
+    }
 
     #[test]
     fn payload_pool_builds_valid_json_with_msisdn() {
