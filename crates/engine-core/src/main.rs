@@ -19,7 +19,7 @@ use engine_core::phone::OptOutRegistry;
 use engine_core::telemetry::TelemetryCollector;
 use engine_core::worker::{spawn_workers, EngineMetrics, WorkerConfig};
 use engine_core::{bind_listener, serve_until_asymmetric, EngineState};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use wal::WalConfig;
 
@@ -228,11 +228,18 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let server_ready = Arc::new(Notify::new());
+    let (server_ready_tx, server_ready_rx) = watch::channel(false);
     let wal_replay_remaining = Arc::new(AtomicU64::new(num_workers as u64));
     let smpp_required = smpp_addr.is_some();
     let smpp_connected = Arc::new(AtomicBool::new(!smpp_required));
     let tenant_inflight = Arc::new(dashmap::DashMap::new());
+    let wal_max_segment_bytes = if args.wal_max_segment_mb > 0 {
+        args.wal_max_segment_mb.saturating_mul(1024 * 1024)
+    } else if args.wal_replay {
+        64 * 1024 * 1024
+    } else {
+        0
+    };
 
     let metrics = Arc::new(EngineMetrics::default());
     let workers = spawn_workers(
@@ -246,7 +253,7 @@ async fn main() -> anyhow::Result<()> {
                 flush_interval: Duration::from_millis(5),
                 sync_on_flush: args.wal_sync,
                 preallocate_bytes: args.wal_prealloc_mb.saturating_mul(1024 * 1024),
-                max_segment_bytes: args.wal_max_segment_mb.saturating_mul(1024 * 1024),
+                max_segment_bytes: wal_max_segment_bytes,
             },
             rbm_addr,
             rbm_pool_size: args.rbm_pool_size,
@@ -261,7 +268,7 @@ async fn main() -> anyhow::Result<()> {
             wal_replay: args.wal_replay,
             capability_cache: Some(Arc::clone(&capability_cache)),
             idempotency: Some(Arc::clone(&idempotency)),
-            server_ready: Some(Arc::clone(&server_ready)),
+            server_ready: Some(server_ready_rx),
             wal_replay_remaining: Some(Arc::clone(&wal_replay_remaining)),
             smpp_connected: Some(Arc::clone(&smpp_connected)),
             tenant_inflight: Some(Arc::clone(&tenant_inflight)),
@@ -270,25 +277,6 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     let (listener, local) = bind_listener(args.bind).await?;
-    // Release replayed WAL dispatches only after the webhook port is open.
-    server_ready.notify_waiters();
-    tracing::info!(
-        addr = %local,
-        rbm_addr = %args.rbm_addr,
-        smpp_addr = ?args.smpp_addr,
-        workers = num_workers,
-        wal_dir = %args.wal_dir.display(),
-        require_auth = args.require_auth,
-        wal_replay = args.wal_replay,
-        max_inflight = args.max_inflight,
-        max_inflight_per_tenant = args.max_inflight_per_tenant,
-        allow_private_webhooks = args.allow_private_webhooks,
-        enforce_credit_lease = args.enforce_credit_lease,
-        shutdown_drain_secs = args.shutdown_drain_secs,
-        oauth_configured = oauth.has_credentials_configured(),
-        "engine-core HTTP/2 server listening"
-    );
-
     let (oltp, credit_leases) = if let Some(ref db_url) = args.database_url {
         let (cache, pool) = OltpCache::connect_and_load(db_url).await?;
         tracing::info!(
@@ -313,6 +301,25 @@ async fn main() -> anyhow::Result<()> {
         });
         (cache, leases)
     };
+
+    // Level-triggered release of replayed WAL dispatches after both listener bind and OLTP load succeed.
+    let _ = server_ready_tx.send(true);
+    tracing::info!(
+        addr = %local,
+        rbm_addr = %args.rbm_addr,
+        smpp_addr = ?args.smpp_addr,
+        workers = num_workers,
+        wal_dir = %args.wal_dir.display(),
+        require_auth = args.require_auth,
+        wal_replay = args.wal_replay,
+        max_inflight = args.max_inflight,
+        max_inflight_per_tenant = args.max_inflight_per_tenant,
+        allow_private_webhooks = args.allow_private_webhooks,
+        enforce_credit_lease = args.enforce_credit_lease,
+        shutdown_drain_secs = args.shutdown_drain_secs,
+        oauth_configured = oauth.has_credentials_configured(),
+        "engine-core HTTP/2 server listening"
+    );
 
     let mut state = EngineState::with_config(
         workers,

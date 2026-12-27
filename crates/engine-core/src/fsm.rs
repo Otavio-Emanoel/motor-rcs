@@ -26,6 +26,7 @@ pub struct MessageEntry {
     pub msisdn: String,
     pub payload: bytes::Bytes,
     pub timer: Option<TimerHandle>,
+    pub wal_seg_idx: u64,
 }
 
 /// Outcome of applying an RCS webhook event to the FSM.
@@ -42,6 +43,7 @@ impl MessageEntry {
             msisdn,
             payload,
             timer: None,
+            wal_seg_idx: 0,
         }
     }
 

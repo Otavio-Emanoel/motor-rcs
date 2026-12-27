@@ -17,8 +17,11 @@ use fastbloom::BloomFilter;
 use hdrhistogram::Histogram;
 use smpp_client::SmppClient;
 use timing_wheel::TimingWheel;
-use tokio::sync::{oneshot, Notify};
-use wal::{encode_completed, encode_pending_with_idem, PendingWalRecord, WalConfig, WalReader, WalWriter};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
+use wal::{
+    encode_completed, encode_pending_with_idem, has_any_segments, PendingWalRecord, WalConfig,
+    WalReader, WalWriter, DEFAULT_MAX_REPLAY_IDEM_HASHES,
+};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::billing::{BillingTracker, BillingType};
@@ -303,7 +306,7 @@ pub struct WorkerConfig {
     pub wal_replay: bool,
     pub capability_cache: Option<Arc<NegativeCapabilityCache>>,
     pub idempotency: Option<Arc<RotatingIdempotencyFilter>>,
-    pub server_ready: Option<Arc<Notify>>,
+    pub server_ready: Option<watch::Receiver<bool>>,
     pub wal_replay_remaining: Option<Arc<AtomicU64>>,
     pub smpp_connected: Option<Arc<AtomicBool>>,
     pub tenant_inflight: Option<Arc<dashmap::DashMap<String, AtomicU64>>>,
@@ -431,7 +434,7 @@ impl WorkerLocalState {
     #[inline]
     fn mark_wal_completed(&self, msg_id: &str) {
         if self.wal_replay {
-            let _ = self.wal.enqueue_bytes(encode_completed(msg_id));
+            let _ = self.wal.try_enqueue_bytes(encode_completed(msg_id));
         }
     }
 
@@ -828,15 +831,17 @@ async fn run_worker_loop(
     metrics: Arc<EngineMetrics>,
 ) {
     let wal_path = config.wal_dir.join(format!("worker_{worker_id}.wal"));
-    let replayed_records: Vec<PendingWalRecord> = if config.wal_replay
-        && (wal_path.exists()
-            || config
-                .wal_dir
-                .join(format!("worker_{worker_id}.wal.seg.000001"))
-                .exists())
+    let replayed_records: Vec<PendingWalRecord> = if config.wal_replay && has_any_segments(&wal_path)
     {
-        match WalReader::replay_state_from_base(&wal_path) {
+        match WalReader::replay_state_from_base_with_options(
+            &wal_path,
+            Some(Duration::from_secs(600)),
+            DEFAULT_MAX_REPLAY_IDEM_HASHES,
+        ) {
             Ok(state) => {
+                if state.salvaged_tail {
+                    metrics.wal_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(ref idem_filter) = config.idempotency {
                     for h in state.seen_idem_hashes {
                         idem_filter.hydrate_hash(h);
@@ -853,11 +858,12 @@ async fn run_worker_loop(
                 state.pending
             }
             Err(err) => {
-                tracing::warn!(
+                metrics.wal_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
                     worker = worker_id,
                     path = %wal_path.display(),
                     error = %err,
-                    "failed to replay WAL; continuing startup"
+                    "failed to replay WAL (sealed segment corruption); aborting replay for shard"
                 );
                 Vec::new()
             }
@@ -1012,21 +1018,27 @@ async fn run_worker_loop(
         let inf_replay = Arc::clone(&inflight);
         let st_replay = Rc::clone(&local_state);
         tokio::task::spawn_local(async move {
-            if let Some(ready) = ready_opt {
-                ready.notified().await;
+            if let Some(mut ready) = ready_opt {
+                if ready.wait_for(|&r| r).await.is_err() {
+                    return;
+                }
             }
+            let replay_sem = Arc::new(Semaphore::new(256));
             for rec in replayed_records {
+                let Ok(permit) = Arc::clone(&replay_sem).acquire_owned().await else {
+                    break;
+                };
                 m_replay.wal_replayed.fetch_add(1, Ordering::Relaxed);
                 let msg_id = rec.msg_id;
                 let msisdn = rec.msisdn;
                 let payload = rec.payload;
                 {
                     let mut st = st_replay.borrow_mut();
+                    let seg_idx = st.wal.active_segment_index();
                     st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
-                    st.fsm.insert(
-                        msg_id.clone(),
-                        MessageEntry::new(msisdn.clone(), payload.clone()),
-                    );
+                    let mut entry = MessageEntry::new(msisdn.clone(), payload.clone());
+                    entry.wal_seg_idx = seg_idx;
+                    st.fsm.insert(msg_id.clone(), entry);
                     inf_replay.store(st.fsm.len() as u64, Ordering::Relaxed);
                 }
                 let pool = Rc::clone(&pool_replay);
@@ -1034,6 +1046,7 @@ async fn run_worker_loop(
                 let inf_rbm = Arc::clone(&inf_replay);
                 let st_inner = Rc::clone(&st_replay);
                 tokio::task::spawn_local(async move {
+                    let _permit = permit;
                     match pool.dispatch(&msg_id, &msisdn, payload.clone(), ttl_secs).await {
                         Ok(RbmOutcome::Accepted) => {
                             m_rbm.dispatched_rbm.fetch_add(1, Ordering::Relaxed);
@@ -1562,6 +1575,12 @@ async fn run_worker_loop(
                         if ticks % 100 == 0 {
                             st.prune_expired_conversations();
                         }
+                        if st.wal_replay && ticks % 600 == 0 {
+                            let min_pending_seg = st.fsm.values().map(|e| e.wal_seg_idx).min();
+                            let _ = st
+                                .wal
+                                .prune_sealed_segments(Duration::from_secs(600), min_pending_seg);
+                        }
                     }
                 }
             }
@@ -1628,11 +1647,11 @@ async fn run_worker_loop(
 
                         let known_no_rcs = {
                             let mut st = st_rc.borrow_mut();
+                            let seg_idx = st.wal.active_segment_index();
                             st.emit_event(&msg_id, &msisdn, "RCS", "QUEUED");
-                            st.fsm.insert(
-                                msg_id.clone(),
-                                MessageEntry::new(msisdn.clone(), payload.clone()),
-                            );
+                            let mut entry = MessageEntry::new(msisdn.clone(), payload.clone());
+                            entry.wal_seg_idx = seg_idx;
+                            st.fsm.insert(msg_id.clone(), entry);
                             if let Some(meta_box) = meta {
                                 let h = xxh3_64(msisdn.as_bytes());
                                 st.conversation_router.record_outbound(

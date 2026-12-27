@@ -41,7 +41,7 @@ use smpp_client::pdu::{
     CMD_SUBMIT_SM, CMD_SUBMIT_SM_RESP, ESME_ROK,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use wal::{encode_completed, encode_pending_with_idem, WalConfig, WalWriter};
 
 fn unique_wal_dir(tag: &str) -> std::path::PathBuf {
@@ -355,7 +355,7 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
         0.001,
         Duration::from_secs(300),
     ));
-    let server_ready = Arc::new(Notify::new());
+    let (server_ready_tx, server_ready_rx) = watch::channel(false);
     let wal_replay_remaining = Arc::new(AtomicU64::new(1));
     let metrics = Arc::new(EngineMetrics::default());
 
@@ -381,7 +381,7 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
             wal_replay: true,
             capability_cache: None,
             idempotency: Some(Arc::clone(&idempotency)),
-            server_ready: Some(Arc::clone(&server_ready)),
+            server_ready: Some(server_ready_rx),
             wal_replay_remaining: Some(Arc::clone(&wal_replay_remaining)),
             smpp_connected: None,
             tenant_inflight: None,
@@ -400,7 +400,7 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
     assert!(!idempotency.check_and_insert(pending_key));
 
     // Signal server_ready -> pending record dispatches reusing ?messageId=pend-1
-    server_ready.notify_waiters();
+    let _ = server_ready_tx.send(true);
     tokio::time::timeout(Duration::from_secs(2), async {
         while replayed_uris.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -411,6 +411,50 @@ async fn wal_replay_hydrates_idem_key_and_waits_for_server_ready() {
     assert_eq!(replayed_uris.lock().await[0], "/v1/phones/+5511999990002/agentMessages?messageId=pend-1");
 
     drop(workers);
+
+    // Verify level-triggered pre-signaled server_ready never suffers lost wakeup
+    let (pre_tx, pre_rx) = watch::channel(true);
+    let _ = pre_tx;
+    let metrics_pre = Arc::new(EngineMetrics::default());
+    let workers_pre = spawn_workers(
+        1,
+        &WorkerConfig {
+            ring_capacity: 64,
+            wal_dir: wal_dir.clone(),
+            wal_config: WalConfig {
+                sync_on_flush: false,
+                ..Default::default()
+            },
+            rbm_addr,
+            rbm_pool_size: 1,
+            smpp_addr: None,
+            rcs_timeout: Duration::from_secs(5),
+            telemetry: None,
+            demo_bus: None,
+            optouts: None,
+            callback_dispatcher: None,
+            fallback_dispatcher: None,
+            billing: None,
+            wal_replay: true,
+            capability_cache: None,
+            idempotency: None,
+            server_ready: Some(pre_rx),
+            wal_replay_remaining: None,
+            smpp_connected: None,
+            tenant_inflight: None,
+        },
+        Arc::clone(&metrics_pre),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while metrics_pre.wal_replayed.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("pre-signaled server_ready must never deadlock replay");
+    drop(workers_pre);
+
     let _ = std::fs::remove_dir_all(&wal_dir);
 }
 
