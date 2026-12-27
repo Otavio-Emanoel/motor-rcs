@@ -4,10 +4,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,26 +80,75 @@ pub struct BatchMessage {
     pub tenant_permit: Option<TenantInflightPermit>,
 }
 
+/// 64-byte cache-line padded wrapper eliminating MESI false sharing on hot atomic counters.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+static ENGINE_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Compact 32-bit monotonic microsecond timestamp relative to engine boot (wraps every ~71.5 min).
+/// Keeps [`WorkerCommand`] ring slots strictly inside a single 64-byte CPU cache line.
+#[inline]
+pub fn monotonic_now_us() -> u32 {
+    let epoch = ENGINE_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_micros() as u32
+}
+
+/// Computes elapsed microseconds since `enqueued_us` with wrap-safe subtraction.
+#[inline]
+pub fn elapsed_since_us(enqueued_us: u32) -> u64 {
+    monotonic_now_us().wrapping_sub(enqueued_us) as u64
+}
+
+/// Boxed payload for [`WorkerCommand::SendMessage`] so the enum stays <= 56 bytes
+/// and `Slot<WorkerCommand>` fits in an exact 64-byte CPU cache line.
+pub struct SendMessageCmd {
+    pub msg_id: String,
+    pub msisdn: String,
+    pub payload: Bytes,
+    pub meta: Option<Box<SendMessageMeta>>,
+    pub idem_hash: Option<u128>,
+    pub tenant_permit: Option<TenantInflightPermit>,
+    pub wal_ack: oneshot::Sender<Result<(), ()>>,
+}
+
+/// Boxed optional text/agent payload for [`WorkerCommand::UserMessage`] (zero alloc when absent).
+pub struct UserMessagePayload {
+    pub text: Option<String>,
+    pub agent_id: Option<String>,
+}
+
 /// Action button click event payload (boxed inside [`WorkerCommand`] to keep ring slots small).
 pub struct ClickCommand {
     pub msg_id: String,
     pub msisdn_hash: u64,
     pub button_type: String,
     pub label: String,
-    pub enqueued_at: Instant,
+    pub enqueued_us: u32,
 }
 
 /// Commands routed to a pinned worker via its dual-priority lock-free ring buffers.
+///
+/// Strictly sized `<= 56` bytes so each [`LockFreeRingBuffer`] slot fits inside an exact
+/// 64-byte CPU cache line (verified by compile-time assertion).
 pub enum WorkerCommand {
-    SendMessage {
-        msg_id: String,
-        msisdn: String,
-        payload: Bytes,
-        meta: Option<Box<SendMessageMeta>>,
-        idem_hash: Option<u128>,
-        tenant_permit: Option<TenantInflightPermit>,
-        wal_ack: oneshot::Sender<Result<(), ()>>,
-    },
+    SendMessage(Box<SendMessageCmd>),
     SendBatch {
         items: Vec<BatchMessage>,
         wal_ack: oneshot::Sender<Result<(), ()>>,
@@ -106,23 +156,25 @@ pub enum WorkerCommand {
     RbmWebhook {
         msg_id: String,
         event: RbmWebhookEvent,
-        enqueued_at: Instant,
+        enqueued_us: u32,
     },
-    /// Customer inbound MO message (`USER_MESSAGE`). Zero allocation when `text`/`agent_id` are `None`.
+    /// Customer inbound MO message (`USER_MESSAGE`). Zero allocation when `payload` is `None`.
     UserMessage {
         msisdn_hash: u64,
-        enqueued_at: Instant,
-        text: Option<String>,
-        agent_id: Option<String>,
+        enqueued_us: u32,
+        payload: Option<Box<UserMessagePayload>>,
     },
     /// Action button click event reported by RBM.
     Click(Box<ClickCommand>),
     /// Message TTL revoked by the RBM gateway before delivery.
     TtlExpired {
         msg_id: String,
-        enqueued_at: Instant,
+        enqueued_us: u32,
     },
 }
+
+// Compile-time guarantee: every ring buffer slot for `WorkerCommand` is an exact 64-byte cache line!
+const _: () = assert!(crate::ring::slot_size::<WorkerCommand>() == 64);
 
 /// Lock-free summary + sampled HDR histogram of callback queue wait times
 /// (time from edge enqueue into the worker ring buffer until worker pop).
@@ -204,20 +256,22 @@ impl CallbackQueueMetrics {
 }
 
 /// Shared atomic metrics across the engine.
+/// High-frequency hot counters are 64-byte cache-line padded to eliminate MESI false sharing
+/// between edge HTTP threads and pinned worker threads.
 #[derive(Default)]
 pub struct EngineMetrics {
-    pub accepted: AtomicU64,
-    pub dispatched_rbm: AtomicU64,
-    pub delivered_rcs: AtomicU64,
-    pub read_rcs: AtomicU64,
-    pub inbound_mo: AtomicU64,
+    pub accepted: CachePadded<AtomicU64>,
+    pub dispatched_rbm: CachePadded<AtomicU64>,
+    pub delivered_rcs: CachePadded<AtomicU64>,
+    pub read_rcs: CachePadded<AtomicU64>,
+    pub inbound_mo: CachePadded<AtomicU64>,
     pub conversation_sessions_opened: AtomicU64,
     pub conversation_multi_turn: AtomicU64,
     pub conversation_active: AtomicU64,
     pub callback_queue: CallbackQueueMetrics,
-    pub fallback_sms: AtomicU64,
-    pub sent_sms: AtomicU64,
-    pub delivered_sms: AtomicU64,
+    pub fallback_sms: CachePadded<AtomicU64>,
+    pub sent_sms: CachePadded<AtomicU64>,
+    pub delivered_sms: CachePadded<AtomicU64>,
     pub late_rcs_discarded: AtomicU64,
     pub hmac_invalid: AtomicU64,
     pub dlq_enqueued: AtomicU64,
@@ -225,11 +279,11 @@ pub struct EngineMetrics {
     pub failed: AtomicU64,
     pub duplicate_deliveries: AtomicU64,
     pub rbm_errors: AtomicU64,
-    pub ring_full: AtomicU64,
+    pub ring_full: CachePadded<AtomicU64>,
     pub wal_errors: AtomicU64,
     pub duplicate_idempotency: AtomicU64,
-    pub rate_limited: AtomicU64,
-    pub high_prio_processed: AtomicU64,
+    pub rate_limited: CachePadded<AtomicU64>,
+    pub high_prio_processed: CachePadded<AtomicU64>,
     pub wal_replayed: AtomicU64,
     pub clicks: AtomicU64,
     pub optout_blocked: AtomicU64,
@@ -245,23 +299,34 @@ pub struct EngineMetrics {
 }
 
 /// Handle used by the HTTP/2 edge server to push commands into a worker's
-/// dual-priority lock-free ring buffers.
+/// dual-priority lock-free ring buffers with Dekker-fenced lazy wakeup.
 pub struct WorkerHandle {
     pub id: usize,
     high_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     low_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     notify: Arc<Notify>,
+    parked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
+    #[inline]
+    fn wake_if_parked(&self) {
+        // Dekker pair with consumer's `parked.store(true, SeqCst)` + `is_empty()` check:
+        // skips >99% of `Notify::notify_one()` mutex/atomic operations when worker is active.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::Acquire) {
+            self.notify.notify_one();
+        }
+    }
+
     /// Attempts to enqueue a high-priority command (webhooks, MO, clicks, TTL revocations, priority sends).
     #[inline]
     pub fn try_enqueue_high(&self, cmd: WorkerCommand) -> Result<(), WorkerCommand> {
         self.high_ring.try_push(cmd)?;
-        self.notify.notify_one();
+        self.wake_if_parked();
         Ok(())
     }
 
@@ -269,7 +334,7 @@ impl WorkerHandle {
     #[inline]
     pub fn try_enqueue(&self, cmd: WorkerCommand) -> Result<(), WorkerCommand> {
         self.low_ring.try_push(cmd)?;
-        self.notify.notify_one();
+        self.wake_if_parked();
         Ok(())
     }
 
@@ -322,31 +387,40 @@ pub struct WorkerConfig {
     pub tenant_inflight: Option<Arc<dashmap::DashMap<String, Arc<AtomicU64>>>>,
 }
 
-/// Spawns `num_workers` OS threads pinned to available CPU cores.
+/// Spawns `num_workers` OS threads, pinning them to dedicated cores when spare cores exist
+/// for the edge runtime and letting the OS scheduler balance cleanly on <= 2 vCPU hosts.
 pub fn spawn_workers(
     num_workers: usize,
     config: &WorkerConfig,
     metrics: Arc<EngineMetrics>,
 ) -> anyhow::Result<Vec<WorkerHandle>> {
     let available_cores = core_affinity::get_core_ids().unwrap_or_default();
+    let num_cores = available_cores.len();
+    // Only hard-pin workers when dedicated cores exist beyond the edge runtime threads;
+    // on constrained 2-vCPU hosts, hard-pinning causes severe edge-vs-worker CFS starvation.
+    let should_pin = num_cores > 0 && num_workers < num_cores;
+    let low_cap = config.ring_capacity.max(64).next_power_of_two();
+    let high_cap = config.ring_capacity.clamp(64, 4_096).next_power_of_two();
     let mut handles = Vec::with_capacity(num_workers);
 
     for id in 0..num_workers {
-        let core_id: Option<CoreId> = if available_cores.is_empty() {
-            None
+        let core_id: Option<CoreId> = if should_pin {
+            Some(available_cores[id % num_cores])
         } else {
-            Some(available_cores[id % available_cores.len()])
+            None
         };
 
-        let high_ring = Arc::new(LockFreeRingBuffer::with_capacity(config.ring_capacity));
-        let low_ring = Arc::new(LockFreeRingBuffer::with_capacity(config.ring_capacity));
+        let high_ring = Arc::new(LockFreeRingBuffer::with_capacity(high_cap));
+        let low_ring = Arc::new(LockFreeRingBuffer::with_capacity(low_cap));
         let notify = Arc::new(Notify::new());
+        let parked = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(AtomicU64::new(0));
 
         let w_high_ring = Arc::clone(&high_ring);
         let w_low_ring = Arc::clone(&low_ring);
         let w_notify = Arc::clone(&notify);
+        let w_parked = Arc::clone(&parked);
         let w_shutdown = Arc::clone(&shutdown);
         let w_inflight = Arc::clone(&inflight);
         let w_metrics = Arc::clone(&metrics);
@@ -359,7 +433,11 @@ pub fn spawn_workers(
                     let pinned = core_affinity::set_for_current(cid);
                     tracing::info!(worker = id, core = cid.id, pinned, "worker thread started");
                 } else {
-                    tracing::info!(worker = id, "worker thread started (no core_affinity)");
+                    tracing::info!(
+                        worker = id,
+                        cores = num_cores,
+                        "worker thread started (OS CFS balanced)"
+                    );
                 }
 
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -375,6 +453,7 @@ pub fn spawn_workers(
                     w_high_ring,
                     w_low_ring,
                     w_notify,
+                    w_parked,
                     w_shutdown,
                     w_inflight,
                     w_metrics,
@@ -386,6 +465,7 @@ pub fn spawn_workers(
             high_ring,
             low_ring,
             notify,
+            parked,
             shutdown,
             inflight,
             thread: Some(thread),
@@ -1249,6 +1329,7 @@ async fn run_worker_loop(
     high_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     low_ring: Arc<LockFreeRingBuffer<WorkerCommand>>,
     notify: Arc<Notify>,
+    parked: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     inflight: Arc<AtomicU64>,
     metrics: Arc<EngineMetrics>,
@@ -1931,15 +2012,16 @@ async fn run_worker_loop(
                 drained_cmds += 1;
             }
             match next_cmd {
-                Some(WorkerCommand::SendMessage {
-                    msg_id,
-                    msisdn,
-                    payload,
-                    meta,
-                    idem_hash,
-                    tenant_permit,
-                    wal_ack,
-                }) => {
+                Some(WorkerCommand::SendMessage(cmd)) => {
+                    let SendMessageCmd {
+                        msg_id,
+                        msisdn,
+                        payload,
+                        meta,
+                        idem_hash,
+                        tenant_permit,
+                        wal_ack,
+                    } = *cmd;
                     send_batch.push(PendingSend {
                         msg_id,
                         msisdn,
@@ -1972,13 +2054,14 @@ async fn run_worker_loop(
                 }
                 Some(WorkerCommand::UserMessage {
                     msisdn_hash,
-                    enqueued_at,
-                    text,
-                    agent_id,
+                    enqueued_us,
+                    payload,
                 }) => {
-                    metrics
-                        .callback_queue
-                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    let (text, agent_id) = match payload {
+                        Some(p) => (p.text, p.agent_id),
+                        None => (None, None),
+                    };
+                    metrics.callback_queue.record(elapsed_since_us(enqueued_us));
                     let mut st = local_state.borrow_mut();
                     let new_session = st.handle_user_message(msisdn_hash);
                     let owner_ctx = if !st.conversation_router.is_empty() {
@@ -2037,11 +2120,9 @@ async fn run_worker_loop(
                         msisdn_hash,
                         button_type,
                         label,
-                        enqueued_at,
+                        enqueued_us,
                     } = *click;
-                    metrics
-                        .callback_queue
-                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    metrics.callback_queue.record(elapsed_since_us(enqueued_us));
                     let mut st = local_state.borrow_mut();
                     st.metrics.clicks.fetch_add(1, Ordering::Relaxed);
                     let click_acct = st
@@ -2114,11 +2195,9 @@ async fn run_worker_loop(
                 }
                 Some(WorkerCommand::TtlExpired {
                     msg_id,
-                    enqueued_at,
+                    enqueued_us,
                 }) => {
-                    metrics
-                        .callback_queue
-                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    metrics.callback_queue.record(elapsed_since_us(enqueued_us));
                     let job = {
                         let mut st = local_state.borrow_mut();
                         let job = st.trigger_fallback(&msg_id);
@@ -2132,11 +2211,9 @@ async fn run_worker_loop(
                 Some(WorkerCommand::RbmWebhook {
                     msg_id,
                     event,
-                    enqueued_at,
+                    enqueued_us,
                 }) => {
-                    metrics
-                        .callback_queue
-                        .record(enqueued_at.elapsed().as_micros() as u64);
+                    metrics.callback_queue.record(elapsed_since_us(enqueued_us));
                     let mut st = local_state.borrow_mut();
                     let (outcome, is_delivered) = if let Some(entry) = st.fsm.get_mut(&msg_id) {
                         match event {
@@ -2285,14 +2362,22 @@ async fn run_worker_loop(
                 tokio::task::yield_now().await;
                 continue;
             }
+            // Dekker fence: publish `parked = true` before final empty check so no producer wakeup is lost.
+            parked.store(true, Ordering::SeqCst);
+            if !high_ring.is_empty() || !low_ring.is_empty() {
+                parked.store(false, Ordering::Release);
+                continue;
+            }
             tokio::select! {
                 _ = notify.notified() => {}
                 _ = tick_interval.tick() => {
+                    parked.store(false, Ordering::Release);
                     let elapsed = last_tick.elapsed();
                     last_tick = Instant::now();
                     run_maintenance(elapsed, &mut expired_ids, &mut dlq_ready, &mut ticks);
                 }
             }
+            parked.store(false, Ordering::Release);
             continue;
         }
 

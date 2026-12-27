@@ -25,7 +25,7 @@ pub mod telemetry;
 pub mod tls;
 pub mod worker;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,8 +68,8 @@ use crate::rbm_payload::CanonicalMessage;
 use crate::routing::{extract_msisdn, worker_id_for_msisdn};
 use crate::telemetry::TelemetryCollector;
 use crate::worker::{
-    BatchMessage, ClickCommand, EngineMetrics, RbmWebhookEvent, SendMessageMeta, WorkerCommand,
-    WorkerHandle,
+    monotonic_now_us, BatchMessage, ClickCommand, EngineMetrics, RbmWebhookEvent, SendMessageCmd,
+    SendMessageMeta, UserMessagePayload, WorkerCommand, WorkerHandle,
 };
 
 static ACCEPTED_BODY: &[u8] = br#"{"status":"ACCEPTED"}"#;
@@ -97,8 +97,26 @@ pub const MAX_BATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BATCH_LINES: usize = 1_000;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+const MSG_SEQ_CHUNK: u64 = 1_024;
+
 thread_local! {
     static LOCAL_LIMITER: RefCell<Option<ThreadLocalRateLimiter>> = const { RefCell::new(None) };
+    static LOCAL_SEQ_RANGE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Allocates a unique message sequence ID using a thread-local 1,024-ID chunk to cut
+/// cross-core atomic cache-line contention on `state.next_msg_seq` by 1,024x.
+#[inline]
+fn next_msg_seq_batched(global: &AtomicU64) -> u64 {
+    LOCAL_SEQ_RANGE.with(|cell| {
+        let (mut cur, mut end) = cell.get();
+        if cur >= end {
+            cur = global.fetch_add(MSG_SEQ_CHUNK, Ordering::Relaxed);
+            end = cur.saturating_add(MSG_SEQ_CHUNK);
+        }
+        cell.set((cur + 1, end));
+        cur
+    })
 }
 
 /// Shared state for the HTTP/2 + HTTP/1.1 + WebSocket edge server.
@@ -1262,7 +1280,7 @@ async fn handle_http(
                 ));
             };
             let msisdn = String::from_utf8_lossy(msisdn_bytes).into_owned();
-            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+            let seq = next_msg_seq_batched(&state.next_msg_seq);
             let msg_id = format!("demo-{seq}");
 
             let worker_idx = worker_id_for_msisdn(msisdn_bytes, state.workers.len());
@@ -1275,7 +1293,7 @@ async fn handle_http(
                 ));
             }
             let (tx, rx) = oneshot::channel();
-            let cmd = WorkerCommand::SendMessage {
+            let cmd = WorkerCommand::SendMessage(Box::new(SendMessageCmd {
                 msg_id: msg_id.clone(),
                 msisdn: msisdn.clone(),
                 payload: body_bytes,
@@ -1283,7 +1301,7 @@ async fn handle_http(
                 idem_hash: None,
                 tenant_permit: None,
                 wal_ack: tx,
-            };
+            }));
 
             if state.workers[worker_idx].try_enqueue(cmd).is_err() {
                 return Ok(static_response(
@@ -1334,7 +1352,7 @@ async fn handle_http(
             let _ = state.workers[worker_idx].try_enqueue_high(WorkerCommand::RbmWebhook {
                 msg_id,
                 event: RbmWebhookEvent::Read,
-                enqueued_at: Instant::now(),
+                enqueued_us: monotonic_now_us(),
             });
             Ok(static_response(
                 StatusCode::OK,
@@ -1480,12 +1498,16 @@ async fn handle_http(
                             }
                         }
                     }
+                    let payload = if text.is_some() || agent_id.is_some() {
+                        Some(Box::new(UserMessagePayload { text, agent_id }))
+                    } else {
+                        None
+                    };
                     if state.workers[worker_idx]
                         .try_enqueue_high(WorkerCommand::UserMessage {
                             msisdn_hash,
-                            enqueued_at: Instant::now(),
-                            text,
-                            agent_id,
+                            enqueued_us: monotonic_now_us(),
+                            payload,
                         })
                         .is_err()
                     {
@@ -1514,7 +1536,7 @@ async fn handle_http(
                     .try_enqueue_high(WorkerCommand::RbmWebhook {
                         msg_id,
                         event,
-                        enqueued_at: Instant::now(),
+                        enqueued_us: monotonic_now_us(),
                     })
                     .is_err()
                 {
@@ -1560,7 +1582,7 @@ async fn handle_http(
                         .try_enqueue_high(WorkerCommand::RbmWebhook {
                             msg_id,
                             event: RbmWebhookEvent::Delivered,
-                            enqueued_at: Instant::now(),
+                            enqueued_us: monotonic_now_us(),
                         })
                         .map_err(|_| ())
                 }
@@ -1570,7 +1592,7 @@ async fn handle_http(
                         .try_enqueue_high(WorkerCommand::RbmWebhook {
                             msg_id,
                             event: RbmWebhookEvent::Read,
-                            enqueued_at: Instant::now(),
+                            enqueued_us: monotonic_now_us(),
                         })
                         .map_err(|_| ())
                 }
@@ -1579,7 +1601,7 @@ async fn handle_http(
                     state.workers[worker_idx]
                         .try_enqueue_high(WorkerCommand::TtlExpired {
                             msg_id,
-                            enqueued_at: Instant::now(),
+                            enqueued_us: monotonic_now_us(),
                         })
                         .map_err(|_| ())
                 }
@@ -1596,7 +1618,7 @@ async fn handle_http(
                             msisdn_hash,
                             button_type,
                             label,
-                            enqueued_at: Instant::now(),
+                            enqueued_us: monotonic_now_us(),
                         })))
                         .map_err(|_| ())
                 }
@@ -1616,12 +1638,19 @@ async fn handle_http(
                     }
                     let (msisdn_hash, worker_idx) = route_worker(&msisdn);
                     let data_text = text.or(file_url).or(location_query);
+                    let payload = if data_text.is_some() || agent_id.is_some() {
+                        Some(Box::new(UserMessagePayload {
+                            text: data_text,
+                            agent_id,
+                        }))
+                    } else {
+                        None
+                    };
                     state.workers[worker_idx]
                         .try_enqueue_high(WorkerCommand::UserMessage {
                             msisdn_hash,
-                            enqueued_at: Instant::now(),
-                            text: data_text,
-                            agent_id,
+                            enqueued_us: monotonic_now_us(),
+                            payload,
                         })
                         .map_err(|_| ())
                 }
@@ -1715,7 +1744,7 @@ async fn handle_http(
                 let scan = rbm_payload::scan_fast_message(line);
                 if scan.is_rich {
                     let msg_id = scan.id.map(str::to_string).unwrap_or_else(|| {
-                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                        let seq = next_msg_seq_batched(&state.next_msg_seq);
                         format!("msg-{seq}")
                     });
                     let line_bytes = Bytes::copy_from_slice(line);
@@ -1753,7 +1782,7 @@ async fn handle_http(
                         continue;
                     }
                     let msg_id = scan.id.map(str::to_string).unwrap_or_else(|| {
-                        let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+                        let seq = next_msg_seq_batched(&state.next_msg_seq);
                         format!("msg-{seq}")
                     });
                     let worker_idx = worker_id_for_msisdn(msisdn.as_bytes(), num_workers);
@@ -1940,7 +1969,7 @@ async fn handle_http(
                     DRAINING_BODY,
                 ));
             }
-            let seq = state.next_msg_seq.fetch_add(1, Ordering::Relaxed);
+            let seq = next_msg_seq_batched(&state.next_msg_seq);
             let t0 = if (seq & 63) == 0 {
                 Some(Instant::now())
             } else {
@@ -2098,7 +2127,7 @@ async fn handle_http(
             };
 
             let (tx, rx) = oneshot::channel();
-            let cmd = WorkerCommand::SendMessage {
+            let cmd = WorkerCommand::SendMessage(Box::new(SendMessageCmd {
                 msg_id,
                 msisdn,
                 payload: out_payload,
@@ -2106,7 +2135,7 @@ async fn handle_http(
                 idem_hash,
                 tenant_permit: Some(tenant_permit),
                 wal_ack: tx,
-            };
+            }));
 
             let enqueue_res = if is_high {
                 state.workers[worker_idx].try_enqueue_high(cmd)

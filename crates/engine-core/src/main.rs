@@ -5,6 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 use engine_core::billing::BillingTracker;
 use engine_core::callback_dispatcher::ClientCallbackDispatcher;
 use engine_core::capability_cache::{NegativeCapabilityCache, DEFAULT_NEG_CAP_MAX_ENTRIES};
@@ -43,7 +47,7 @@ struct Args {
     #[arg(long)]
     workers: Option<usize>,
 
-    #[arg(long, default_value_t = 32768)]
+    #[arg(long, default_value_t = 8192)]
     ring_capacity: usize,
 
     #[arg(long, default_value_t = 8)]
@@ -163,15 +167,29 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let detected_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    // Avoid oversubscribing <= 2 vCPU hosts: 1 edge thread + N workers + WAL threads.
+    let edge_threads = if detected_cores <= 2 { 1 } else { 2 };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(edge_threads)
+        .thread_name("engine-edge")
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(args, detected_cores, edge_threads))
+}
+
+async fn async_main(args: Args, detected_cores: usize, edge_threads: usize) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    let args = Args::parse();
     if args.rcs_timeout_ms <= 5 || args.ring_capacity < 64 || args.max_inflight == 0 {
         anyhow::bail!(
             "invalid configuration: require rcs_timeout_ms > 5 (got {}), ring_capacity >= 64 (got {}), max_inflight > 0 (got {})",
@@ -180,11 +198,8 @@ async fn main() -> anyhow::Result<()> {
             args.max_inflight
         );
     }
-    let detected_cores = core_affinity::get_core_ids()
-        .map(|c| c.len())
-        .unwrap_or(2)
-        .clamp(1, 4);
-    let num_workers = args.workers.unwrap_or(detected_cores).max(1);
+    let default_workers = detected_cores.clamp(1, 4);
+    let num_workers = args.workers.unwrap_or(default_workers).max(1);
 
     let telemetry = if let Some(ref ch_addr) = args.clickhouse_addr {
         tracing::info!(clickhouse = %ch_addr, "starting async ClickHouse bulk telemetry flusher");
@@ -396,6 +411,7 @@ async fn main() -> anyhow::Result<()> {
     state.require_auth = args.require_auth;
     state.enable_demo_endpoints = args.enable_demo_endpoints;
     state.max_connections = args.max_connections;
+    state.edge_threads = edge_threads;
     state.cors_origin = args.cors_origin;
     state.max_inflight_per_worker = args.max_inflight;
     state.max_inflight_per_tenant = args.max_inflight_per_tenant;

@@ -27,6 +27,7 @@ tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
 unicode-normalization = { workspace = true }
 unicode-segmentation = { workspace = true }
+mimalloc = { workspace = true }
 sqlx = { workspace = true }
 dashmap = { workspace = true }
 hdrhistogram = { workspace = true }
